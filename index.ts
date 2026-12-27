@@ -1,0 +1,68 @@
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import {
+	BASE_URL,
+	CONSOLE_KEYS_URL,
+	FALLBACK_MODELS,
+	fetchRouterPlusModels,
+	PROVIDER_ID,
+	PROVIDER_NAME,
+	routerplusUsageProvider,
+	type RouterPlusModel,
+	validateApiKey,
+} from "./routerplus";
+
+/**
+ * Host `Effort` is a const enum, so equal wire strings are not structurally
+ * assignable.
+ */
+function asHostModel(model: RouterPlusModel) {
+	return {
+		...model,
+		thinking: {
+			mode: "effort" as const,
+			efforts: model.thinking.efforts.map(effort => effort as never),
+			defaultLevel: model.thinking.defaultLevel as never,
+		},
+	};
+}
+
+export default function routerplus(pi: ExtensionAPI) {
+	pi.registerProvider(PROVIDER_ID, {
+		baseUrl: BASE_URL,
+		api: "openai-completions",
+		// Fallback below the /login credential; resolves to the real value when set.
+		apiKey: "TM_API_KEY",
+		compat: {
+			supportsReasoningEffort: true,
+			thinkingFormat: "openai",
+			reasoningContentField: "reasoning_content",
+			supportsStore: false,
+		},
+		oauth: {
+			name: PROVIDER_NAME,
+			async login(callbacks) {
+				// Hosts open this URL in the browser (TUI/CLI) and render it in dialogs.
+				callbacks.onAuth({
+					url: CONSOLE_KEYS_URL,
+					instructions:
+						"Create or copy a RouterPlus API key (any key in your org uses DeepSeek Pass), then paste it below.",
+				});
+				const key = (
+					await callbacks.onPrompt({
+						message: "RouterPlus API key (Console → API keys)",
+						placeholder: "tm_vk_...",
+						secret: true,
+					})
+				).trim();
+				if (!key) return "";
+				await validateApiKey(key, callbacks.fetch ?? fetch);
+				return key;
+			},
+		},
+		usage: routerplusUsageProvider as never,
+		models: FALLBACK_MODELS.map(asHostModel),
+		async fetchDynamicModels(apiKey) {
+			return (await fetchRouterPlusModels(apiKey)).map(asHostModel);
+		},
+	});
+}

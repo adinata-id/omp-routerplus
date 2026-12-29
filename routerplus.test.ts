@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import routerplus from "./index";
 import {
 	BASE_URL,
@@ -6,505 +6,1102 @@ import {
 	CONSOLE_KEYS_URL,
 	DEEPSEEK_PASS_FALLBACK_MODEL,
 	DEEPSEEK_PASS_MODEL_ID,
+	FALLBACK_MODELS,
 	fetchRouterPlusModels,
 	fetchRouterPlusUsage,
 	nextUtcResetMs,
 	PROVIDER_ID,
-	PROVIDER_NAME,
 	PUBLIC_MODELS_URL,
+	RouterPlusAuthError,
 	routerplusUsageProvider,
 	validateApiKey,
+	type RouterPlusModel,
+	type RouterPlusUsageFetchParams,
+	type RouterPlusUsageFetchContext,
+	type RouterPlusUsageReport,
 } from "./routerplus";
 
+type RecordedCall = { url: string; headers: Record<string, string>; signal?: AbortSignal | null };
+
 function jsonResponse(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { "Content-Type": "application/json" },
-	});
+	return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function recordingFetch(responder: (url: string) => Response | Promise<Response>): {
+	fetchImpl: typeof fetch;
+	calls: RecordedCall[];
+} {
+	const calls: RecordedCall[] = [];
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		const headers = Object.fromEntries(new Headers(init?.headers).entries());
+		calls.push({ url, headers, signal: init?.signal });
+		return responder(url);
+	}) as typeof fetch;
+	return { fetchImpl, calls };
+}
+
+const PASS_DESCRIPTOR = {
+	id: DEEPSEEK_PASS_MODEL_ID,
+	architecture: { input_modalities: ["text", "image"] },
+};
+
+const PASS_CATALOG = {
+	id: DEEPSEEK_PASS_MODEL_ID,
+	display_name: "DeepSeek V4.1 Flash 1214",
+	context_length: 1_040_000,
+	max_output_tokens: 943_718,
+	pricing_usd_per_million: { prompt: "0.14", completion: "0.22", cached_prompt: "0.006" },
+};
+
+const NOW = Date.UTC(2026, 11, 27, 12, 0, 0);
+
+function usageParams(overrides: Partial<RouterPlusUsageFetchParams> = {}): RouterPlusUsageFetchParams {
+	return {
+		provider: PROVIDER_ID,
+		credential: { type: "api_key", apiKey: "tm_vk_test" },
+		...overrides,
+	};
+}
+
+function rawRecord(report: RouterPlusUsageReport | null): Record<string, unknown> | undefined {
+	if (!report || typeof report.raw !== "object" || report.raw === null) return undefined;
+	return report.raw as Record<string, unknown>;
 }
 
 describe("buildDeepSeekPassModel", () => {
-	it("merges descriptor modalities and catalog metadata in USD/1M without micro division", () => {
+	test("merges live descriptor and catalog fields in USD per million", () => {
 		const model = buildDeepSeekPassModel(
+			{ id: DEEPSEEK_PASS_MODEL_ID, architecture: { input_modalities: ["text", "image"] } },
 			{
-				id: DEEPSEEK_PASS_MODEL_ID,
-				architecture: { input_modalities: ["text", "image", "audio"] },
-			},
-			{
-				id: DEEPSEEK_PASS_MODEL_ID,
-				display_name: "DeepSeek V4.1 Flash Live",
-				context_length: 1_040_000,
-				max_output_tokens: 943_718,
+				display_name: "Flash Live",
+				context_length: 2_000_000,
+				max_output_tokens: 123_456,
 				pricing_usd_per_million: {
-					prompt: "0.14",
-					completion: "0.22",
-					cached_prompt: "0.006",
+					prompt: "0.2",
+					completion: 0.8,
+					cached_prompt: "0.05",
 					cache_write: "0.01",
 				},
 			},
 		);
 
-		expect(model.id).toBe(DEEPSEEK_PASS_MODEL_ID);
-		expect(model.name).toBe("DeepSeek V4.1 Flash Live");
-		expect(model.contextWindow).toBe(1_040_000);
-		expect(model.maxTokens).toBe(943_718);
-		expect(model.input).toEqual(["text", "image"]);
-		expect(model.cost).toEqual({
-			input: 0.14,
-			output: 0.22,
-			cacheRead: 0.006,
-			cacheWrite: 0.01,
+		expect(model).toEqual({
+			id: DEEPSEEK_PASS_MODEL_ID,
+			name: "Flash Live",
+			reasoning: true,
+			input: ["text", "image"],
+			supportsTools: true,
+			omitMaxOutputTokens: true,
+			cost: { input: 0.2, output: 0.8, cacheRead: 0.05, cacheWrite: 0.01 },
+			contextWindow: 2_000_000,
+			maxTokens: 123_456,
+			thinking: { mode: "effort", efforts: ["low", "high", "max"], defaultLevel: "high" },
 		});
-		expect(model.reasoning).toBe(true);
-		expect(model.supportsTools).toBe(true);
-		expect(model.omitMaxOutputTokens).toBe(true);
-		expect(model.thinking).toEqual({
+	});
+
+	test("handles text-only routes and defaults missing catalog fields", () => {
+		const textOnly = buildDeepSeekPassModel({ architecture: { input_modalities: ["text"] } }, undefined);
+		expect(textOnly.input).toEqual(["text"]);
+		expect(textOnly.name).toBe("DeepSeek V4.1 Flash 1214");
+		expect(textOnly.contextWindow).toBe(1_040_000);
+		expect(textOnly.maxTokens).toBe(393_216);
+		expect(textOnly.cost).toEqual({ input: 0.14, output: 0.22, cacheRead: 0.006, cacheWrite: 0 });
+		expect(textOnly.omitMaxOutputTokens).toBe(true);
+		expect(textOnly.supportsTools).toBe(true);
+		expect(textOnly.reasoning).toBe(true);
+		expect(textOnly.thinking).toEqual({
 			mode: "effort",
 			efforts: ["low", "high", "max"],
 			defaultLevel: "high",
 		});
-	});
 
-	it("handles text-only descriptor routes", () => {
-		const model = buildDeepSeekPassModel(
-			{ id: DEEPSEEK_PASS_MODEL_ID, architecture: { input_modalities: ["text"] } },
-			undefined,
+		expect(buildDeepSeekPassModel(undefined, { context_length: 0, max_output_tokens: -5 })).toEqual(
+			DEEPSEEK_PASS_FALLBACK_MODEL,
 		);
-		expect(model.input).toEqual(["text"]);
-		expect(model.contextWindow).toBe(DEEPSEEK_PASS_FALLBACK_MODEL.contextWindow);
-		expect(model.maxTokens).toBe(DEEPSEEK_PASS_FALLBACK_MODEL.maxTokens);
+		expect(buildDeepSeekPassModel(undefined, undefined)).toEqual(DEEPSEEK_PASS_FALLBACK_MODEL);
+		expect(FALLBACK_MODELS).toEqual([DEEPSEEK_PASS_FALLBACK_MODEL]);
 	});
 
-	it("defaults input modalities to text+image when descriptor is absent or omits architecture", () => {
+	test("defaults input modalities to text and image and always keeps text", () => {
 		expect(buildDeepSeekPassModel(undefined, undefined).input).toEqual(["text", "image"]);
-		expect(buildDeepSeekPassModel({ id: DEEPSEEK_PASS_MODEL_ID }, undefined).input).toEqual([
+		expect(buildDeepSeekPassModel({ architecture: {} }, undefined).input).toEqual(["text", "image"]);
+		expect(buildDeepSeekPassModel({ architecture: { input_modalities: ["image"] } }, undefined).input).toEqual([
 			"text",
 			"image",
 		]);
+		expect(
+			buildDeepSeekPassModel({ architecture: { input_modalities: ["audio", "image"] } }, undefined).input,
+		).toEqual(["text", "image"]);
 	});
 });
 
 describe("fetchRouterPlusModels", () => {
-	it("queries both endpoints when authenticated and filters strictly to DeepSeek Pass", async () => {
-		const calls: { url: string; auth: string | null }[] = [];
-		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			const headers = new Headers(init?.headers);
-			calls.push({ url, auth: headers.get("Authorization") });
-
+	test("authenticated discovery queries both catalogs and keeps only the Pass model", async () => {
+		const { fetchImpl, calls } = recordingFetch(url => {
 			if (url === PUBLIC_MODELS_URL) {
 				return jsonResponse({
 					models: [
-						{ id: "anthropic/claude-opus-4-6", display_name: "Claude Opus", context_length: 200_000 },
-						{ id: "rp-sonnet", display_name: "Cursor Alias", context_length: 200_000 },
-						{ id: "flux/image-gen", output_modalities: ["image"] },
-						{
-							id: DEEPSEEK_PASS_MODEL_ID,
-							display_name: "DeepSeek V4.1 Flash 1214",
-							context_length: 1_040_000,
-							max_output_tokens: 943_718,
-							pricing_usd_per_million: { prompt: "0.14", completion: "0.22", cached_prompt: "0.006" },
-						},
+						PASS_CATALOG,
+						{ id: "claude-opus-5.5", display_name: "Claude Opus 5.5" },
+						{ id: "rp-claude-sonnet", display_name: "Cursor alias" },
+						{ id: "bfl/flux-2", display_name: "Image model" },
 					],
 				});
 			}
 			if (url === `${BASE_URL}/models?output_modalities=text`) {
 				return jsonResponse({
+					object: "list",
 					data: [
-						{ id: "anthropic/claude-opus-4-6", architecture: { input_modalities: ["text", "image"] } },
-						{ id: DEEPSEEK_PASS_MODEL_ID, architecture: { input_modalities: ["text"] } },
+						{ id: "claude-opus-5.5", architecture: { input_modalities: ["text"] } },
+						{ id: "rp-claude-sonnet" },
+						PASS_DESCRIPTOR,
+						{ id: "deepseek/deepseek-v4.1-pro", architecture: { input_modalities: ["text"] } },
 					],
 				});
 			}
-			return new Response("not found", { status: 404 });
-		}) as typeof fetch;
+			return jsonResponse({ error: { message: `unexpected ${url}` } }, 500);
+		});
 
-		const models = await fetchRouterPlusModels("tm_vk_test123", mockFetch);
+		const models = await fetchRouterPlusModels("tm_vk_test", fetchImpl);
+
+		expect(models).toHaveLength(1);
+		expect(models[0]).toEqual({
+			id: DEEPSEEK_PASS_MODEL_ID,
+			name: "DeepSeek V4.1 Flash 1214",
+			reasoning: true,
+			input: ["text", "image"],
+			supportsTools: true,
+			omitMaxOutputTokens: true,
+			cost: { input: 0.14, output: 0.22, cacheRead: 0.006, cacheWrite: 0 },
+			contextWindow: 1_040_000,
+			maxTokens: 943_718,
+			thinking: { mode: "effort", efforts: ["low", "high", "max"], defaultLevel: "high" },
+		});
+		expect(calls).toHaveLength(2);
+		const descriptorCall = calls.find(call => call.url === `${BASE_URL}/models?output_modalities=text`);
+		expect(descriptorCall?.headers.authorization).toBe("Bearer tm_vk_test");
+		expect(descriptorCall?.headers.accept).toBe("application/json");
+		const catalogCall = calls.find(call => call.url === PUBLIC_MODELS_URL);
+		expect(catalogCall?.headers.authorization).toBeUndefined();
+	});
+
+	test("unauthenticated discovery queries only the public catalog", async () => {
+		const { fetchImpl, calls } = recordingFetch(url => {
+			expect(url).toBe(PUBLIC_MODELS_URL);
+			return jsonResponse({ models: [PASS_CATALOG, { id: "claude-opus-5.5" }] });
+		});
+
+		const models = await fetchRouterPlusModels(undefined, fetchImpl);
+
 		expect(models).toHaveLength(1);
 		expect(models[0].id).toBe(DEEPSEEK_PASS_MODEL_ID);
-		expect(models[0].input).toEqual(["text"]);
-		expect(models[0].maxTokens).toBe(943_718);
-
-		expect(calls.map(c => c.url).sort()).toEqual(
-			[PUBLIC_MODELS_URL, `${BASE_URL}/models?output_modalities=text`].sort(),
-		);
-		const authCall = calls.find(c => c.url.startsWith(BASE_URL));
-		expect(authCall?.auth).toBe("Bearer tm_vk_test123");
-	});
-
-	it("queries only /api/models.json when unauthenticated", async () => {
-		const urls: string[] = [];
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			urls.push(url);
-			return jsonResponse({
-				models: [{ id: DEEPSEEK_PASS_MODEL_ID, display_name: "DeepSeek V4.1 Flash 1214" }],
-			});
-		}) as typeof fetch;
-
-		const models = await fetchRouterPlusModels(undefined, mockFetch);
-		expect(models).toHaveLength(1);
-		expect(urls).toEqual([PUBLIC_MODELS_URL]);
-	});
-
-	it("succeeds on partial failure when /api/models.json fails but /v1/models has Pass model", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url === PUBLIC_MODELS_URL) return new Response("boom", { status: 503 });
-			return jsonResponse({
-				data: [{ id: DEEPSEEK_PASS_MODEL_ID, architecture: { input_modalities: ["text", "image"] } }],
-			});
-		}) as typeof fetch;
-
-		const models = await fetchRouterPlusModels("tm_vk_ok", mockFetch);
-		expect(models).toHaveLength(1);
-		expect(models[0].id).toBe(DEEPSEEK_PASS_MODEL_ID);
-		expect(models[0].contextWindow).toBe(DEEPSEEK_PASS_FALLBACK_MODEL.contextWindow);
-	});
-
-	it("succeeds on partial failure when /v1/models fails but /api/models.json has Pass model", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url.startsWith(BASE_URL)) return new Response("rate limited", { status: 429 });
-			return jsonResponse({
-				models: [{ id: DEEPSEEK_PASS_MODEL_ID, context_length: 1_040_000 }],
-			});
-		}) as typeof fetch;
-
-		const models = await fetchRouterPlusModels("tm_vk_ok", mockFetch);
-		expect(models).toHaveLength(1);
 		expect(models[0].input).toEqual(["text", "image"]);
+		expect(models[0].maxTokens).toBe(943_718);
+		expect(models[0].cost).toEqual({ input: 0.14, output: 0.22, cacheRead: 0.006, cacheWrite: 0 });
+		expect(calls.map(call => call.url)).toEqual([PUBLIC_MODELS_URL]);
+
+		const blankKey = recordingFetch(() => jsonResponse({ models: [PASS_CATALOG] }));
+		await fetchRouterPlusModels("   ", blankKey.fetchImpl);
+		expect(blankKey.calls.map(call => call.url)).toEqual([PUBLIC_MODELS_URL]);
 	});
 
-	it("rejects on total failure so omp retains cache/fallback", async () => {
-		const mockFetch = (async () => new Response("down", { status: 502 })) as typeof fetch;
-		await expect(fetchRouterPlusModels("tm_vk_ok", mockFetch)).rejects.toThrow(
+	test("partial catalog failures still return the Pass model", async () => {
+		const catalogDown = recordingFetch(url => {
+			if (url === PUBLIC_MODELS_URL) return jsonResponse({ error: { message: "down" } }, 503);
+			return jsonResponse({ data: [PASS_DESCRIPTOR] });
+		});
+		const fromDescriptor = await fetchRouterPlusModels("tm_vk_test", catalogDown.fetchImpl);
+		expect(fromDescriptor).toEqual([buildDeepSeekPassModel(PASS_DESCRIPTOR, undefined)]);
+
+		const modelsDown = recordingFetch(url => {
+			if (url === `${BASE_URL}/models?output_modalities=text`) return jsonResponse({}, 502);
+			return jsonResponse({ models: [PASS_CATALOG] });
+		});
+		const fromCatalog = await fetchRouterPlusModels("tm_vk_test", modelsDown.fetchImpl);
+		expect(fromCatalog).toEqual([buildDeepSeekPassModel(undefined, PASS_CATALOG)]);
+		expect(fromCatalog[0].maxTokens).toBe(943_718);
+	});
+
+	test("throws when catalogs are unreachable", async () => {
+		const httpDown = recordingFetch(() => jsonResponse({ error: { message: "down" } }, 500));
+		await expect(fetchRouterPlusModels("tm_vk_test", httpDown.fetchImpl)).rejects.toThrow(
+			"RouterPlus model catalogs are unreachable",
+		);
+
+		const networkDown = recordingFetch(() => {
+			throw new TypeError("network down");
+		});
+		await expect(fetchRouterPlusModels(undefined, networkDown.fetchImpl)).rejects.toThrow(
 			"RouterPlus model catalogs are unreachable",
 		);
 	});
 
-	it("rejects when neither catalog contains the DeepSeek Pass model", async () => {
-		const mockFetch = (async () => jsonResponse({ models: [{ id: "anthropic/claude-opus-4-6" }] })) as typeof fetch;
-		await expect(fetchRouterPlusModels(undefined, mockFetch)).rejects.toThrow(DEEPSEEK_PASS_MODEL_ID);
+	test("throws when fulfilled catalogs omit the Pass model", async () => {
+		const missing = recordingFetch(url =>
+			url === PUBLIC_MODELS_URL
+				? jsonResponse({ models: [{ id: "claude-opus-5.5" }] })
+				: jsonResponse({ data: [{ id: "rp-claude-sonnet" }] }),
+		);
+		await expect(fetchRouterPlusModels("tm_vk_test", missing.fetchImpl)).rejects.toThrow(
+			`RouterPlus catalog did not include ${DEEPSEEK_PASS_MODEL_ID}`,
+		);
+
+		const partialMissing = recordingFetch(url =>
+			url === PUBLIC_MODELS_URL
+				? jsonResponse({ models: [{ id: "claude-opus-5.5" }] })
+				: jsonResponse({}, 401),
+		);
+		await expect(fetchRouterPlusModels("tm_vk_test", partialMissing.fetchImpl)).rejects.toThrow(
+			`RouterPlus catalog did not include ${DEEPSEEK_PASS_MODEL_ID}`,
+		);
 	});
 });
 
 describe("validateApiKey", () => {
-	it("resolves on HTTP 200", async () => {
-		let seenAuth: string | null = null;
-		let seenUrl = "";
-		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			seenUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			seenAuth = new Headers(init?.headers).get("Authorization");
-			return jsonResponse({ data: [] }, 200);
-		}) as typeof fetch;
+	test("accepts a key when GET /v1/models returns 200", async () => {
+		const { fetchImpl, calls } = recordingFetch(() => jsonResponse({ data: [PASS_DESCRIPTOR] }));
 
-		await expect(validateApiKey("tm_vk_valid", mockFetch)).resolves.toBeUndefined();
-		expect(seenUrl).toBe(`${BASE_URL}/models?output_modalities=text`);
-		expect(seenAuth).toBe("Bearer tm_vk_valid");
+		await expect(validateApiKey("tm_vk_ok", fetchImpl)).resolves.toBeUndefined();
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe(`${BASE_URL}/models?output_modalities=text`);
+		expect(calls[0].headers.authorization).toBe("Bearer tm_vk_ok");
+		expect(calls[0].headers.accept).toBe("application/json");
 	});
 
-	it("surfaces error.message on HTTP 401", async () => {
-		const mockFetch = (async () =>
-			jsonResponse({ error: { code: "auth", message: "missing or invalid API key" } }, 401)) as typeof fetch;
-		await expect(validateApiKey("tm_vk_bad", mockFetch)).rejects.toThrow("missing or invalid API key");
+	test("surfaces RouterPlus error messages", async () => {
+		const unauthorized = recordingFetch(() =>
+			jsonResponse({ error: { code: "auth", message: "missing or invalid API key" } }, 401),
+		);
+		await expect(validateApiKey("tm_vk_bad", unauthorized.fetchImpl)).rejects.toThrow(
+			"missing or invalid API key",
+		);
+
+		const wrongRegionMessage =
+			"This key belongs to another region. Use https://api-in.routerplus.com/v1 instead.";
+		const wrongRegion = recordingFetch(() =>
+			jsonResponse({ error: { code: "wrong_region", message: wrongRegionMessage } }, 403),
+		);
+		await expect(validateApiKey("tm_vk_region", wrongRegion.fetchImpl)).rejects.toThrow(wrongRegionMessage);
+
+		const topLevel = recordingFetch(() => jsonResponse({ message: "key_expired" }, 400));
+		await expect(validateApiKey("tm_vk_old", topLevel.fetchImpl)).rejects.toThrow("key_expired");
 	});
 
-	it("surfaces regional URL error message on HTTP 403 wrong_region", async () => {
-		const msg = "This organization is hosted in India. Use https://api-in.routerplus.com/v1";
-		const mockFetch = (async () =>
-			jsonResponse({ error: { code: "wrong_region", message: msg } }, 403)) as typeof fetch;
-		await expect(validateApiKey("tm_vk_in", mockFetch)).rejects.toThrow(msg);
-	});
-
-	it("falls back to HTTP status on non-JSON error", async () => {
-		const mockFetch = (async () => new Response("Bad Gateway", { status: 502 })) as typeof fetch;
-		await expect(validateApiKey("tm_vk_any", mockFetch)).rejects.toThrow("RouterPlus rejected this key (HTTP 502)");
+	test("falls back to HTTP status for non-JSON errors", async () => {
+		const { fetchImpl } = recordingFetch(() => new Response("upstream unavailable", { status: 502 }));
+		await expect(validateApiKey("tm_vk_bad", fetchImpl)).rejects.toThrow(
+			"RouterPlus rejected this key (HTTP 502)",
+		);
 	});
 });
 
 describe("nextUtcResetMs", () => {
-	const wednesday = Date.UTC(2026, 11, 23, 15, 30, 0); // Wed 2026-12-23T15:30:00Z
-	const monday = Date.UTC(2026, 11, 21, 0, 1, 0); // Mon 2026-12-21T00:01:00Z
-	const sunday = Date.UTC(2026, 11, 27, 23, 59, 0); // Sun 2026-12-27T23:59:00Z
+	test("computes strictly future daily, weekly, and monthly resets in UTC", () => {
+		expect(nextUtcResetMs("daily", Date.UTC(2026, 11, 27, 12))).toBe(Date.UTC(2026, 11, 28));
+		expect(nextUtcResetMs("daily", Date.UTC(2026, 11, 28, 0, 0, 0))).toBe(Date.UTC(2026, 11, 29));
 
-	it("computes daily, weekly, and monthly UTC boundaries", () => {
-		expect(nextUtcResetMs("daily", wednesday)).toBe(Date.UTC(2026, 11, 24, 0, 0, 0));
-		expect(nextUtcResetMs("weekly", wednesday)).toBe(Date.UTC(2026, 11, 28, 0, 0, 0));
-		expect(nextUtcResetMs("weekly", monday)).toBe(Date.UTC(2026, 11, 28, 0, 0, 0));
-		expect(nextUtcResetMs("weekly", sunday)).toBe(Date.UTC(2026, 11, 28, 0, 0, 0));
-		expect(nextUtcResetMs("monthly", wednesday)).toBe(Date.UTC(2027, 0, 1, 0, 0, 0));
+		// 2026-12-27 is a Sunday; reset lands on Monday 00:00 UTC.
+		expect(nextUtcResetMs("weekly", Date.UTC(2026, 11, 27, 12))).toBe(Date.UTC(2026, 11, 28));
+		// Exactly on Monday 00:00 UTC, the next reset is the following Monday.
+		expect(nextUtcResetMs("weekly", Date.UTC(2026, 11, 28, 0))).toBe(Date.UTC(2027, 0, 4));
+		expect(nextUtcResetMs("weekly", Date.UTC(2026, 11, 30, 5))).toBe(Date.UTC(2027, 0, 4));
+
+		expect(nextUtcResetMs("monthly", Date.UTC(2026, 11, 27, 12))).toBe(Date.UTC(2027, 0, 1));
+		expect(nextUtcResetMs("monthly", Date.UTC(2027, 0, 1, 0, 0, 0))).toBe(Date.UTC(2027, 1, 1));
 	});
 
-	it("returns undefined for unknown or missing reset cadences", () => {
-		expect(nextUtcResetMs(undefined, wednesday)).toBeUndefined();
-		expect(nextUtcResetMs("", wednesday)).toBeUndefined();
-		expect(nextUtcResetMs("never", wednesday)).toBeUndefined();
+	test("returns undefined for lifetime and unknown resets", () => {
+		expect(nextUtcResetMs("lifetime", NOW)).toBeUndefined();
+		expect(nextUtcResetMs("yearly", NOW)).toBeUndefined();
+		expect(nextUtcResetMs(undefined, NOW)).toBeUndefined();
 	});
 });
 
 describe("fetchRouterPlusUsage", () => {
-	const now = Date.UTC(2026, 11, 27, 12, 0, 0);
-
-	it("reports /v1/key spend limits, cadence window, and rate_limit note", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url.endsWith("/v1/key")) {
-				return jsonResponse({
-					data: {
-						label: "laptop",
-						limit: 25,
-						usage: 10,
-						usage_in_period: 5,
-						limit_remaining: 20,
-						limit_reset: "monthly",
-						rate_limit: { requests: 120, interval: "1m" },
-					},
-				});
-			}
-			return new Response("not found", { status: 404 });
-		}) as typeof fetch;
-
-		const report = await fetchRouterPlusUsage(
-			{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "tm_vk_1" } },
-			{ fetch: mockFetch },
-			now,
-		);
-
-		expect(report).not.toBeNull();
-		expect(report?.limits).toHaveLength(1);
-		expect(report?.limits[0]).toMatchObject({
-			id: "routerplus:key-spend",
-			label: "Key Spend (laptop)",
-			status: "ok",
-			window: {
-				id: "monthly",
-				label: "Monthly",
-				resetsAt: Date.UTC(2027, 0, 1, 0, 0, 0),
-			},
-			amount: {
-				used: 5,
+	test("reports key spend status and rate limit from GET /v1/key", async () => {
+		const keyPayload = {
+			data: {
+				label: "customer-4711",
+				usage: 3.12,
 				limit: 25,
-				remaining: 20,
-				usedFraction: 0.2,
-				remainingFraction: 0.8,
-				unit: "usd",
+				limit_remaining: 21.88,
+				limit_reset: "monthly",
+				usage_in_period: 3.12,
+				rate_limit: { requests: 300, interval: "1m" },
 			},
+		};
+		const controller = new AbortController();
+		const { fetchImpl, calls } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse(keyPayload);
+			return jsonResponse({ error: { message: "not found" } }, 404);
 		});
-		expect(report?.notes).toEqual(["Key rate limit: 120 req/1m"]);
-	});
-
-	it("marks exhausted key spend limit and handles lifetime window", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url.endsWith("/v1/key")) {
-				return jsonResponse({
-					data: {
-						limit: 10,
-						usage_in_period: 10,
-						limit_remaining: 0,
-						limit_reset: null,
-					},
-				});
-			}
-			return new Response("not found", { status: 404 });
-		}) as typeof fetch;
 
 		const report = await fetchRouterPlusUsage(
-			{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "tm_vk_1" } },
-			{ fetch: mockFetch },
-			now,
+			usageParams({ signal: controller.signal }),
+			{ fetch: fetchImpl },
+			NOW,
 		);
 
-		expect(report?.limits[0]).toMatchObject({
-			id: "routerplus:key-spend",
-			label: "Key Spend",
-			status: "exhausted",
-			window: { id: "lifetime", label: "Lifetime" },
-		});
-	});
+		expect(calls.map(call => call.url).sort()).toEqual([
+			"https://api.routerplus.com/v1/key",
+			"https://api.routerplus.com/v1/usage",
+		]);
+		expect(calls.every(call => call.signal === controller.signal)).toBe(true);
+		expect(calls.every(call => call.headers.authorization === "Bearer tm_vk_test")).toBe(true);
+		expect(calls.every(call => call.headers.accept === "application/json")).toBe(true);
 
-	it("reports /v1/usage prepaid credits at $0 remaining as warning, never exhausted", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url.endsWith("/v1/key")) return new Response("not found", { status: 404 });
-			return jsonResponse({
-				credited_usd: 10,
-				spent_usd: 10,
-				balance_usd: 0,
-			});
-		}) as typeof fetch;
-
-		const report = await fetchRouterPlusUsage(
-			{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "tm_vk_1" } },
-			{ fetch: mockFetch },
-			now,
-		);
-
-		expect(report).not.toBeNull();
+		expect(report?.provider).toBe(PROVIDER_ID);
+		expect(report?.fetchedAt).toBe(NOW);
 		expect(report?.limits).toHaveLength(1);
-		expect(report?.limits[0]).toMatchObject({
-			id: "routerplus:credits",
-			label: "RouterPlus Credits",
-			scope: { provider: PROVIDER_ID, shared: true },
-			status: "warning",
-			amount: {
+		const limit = report!.limits[0];
+		expect(limit.id).toBe("routerplus:key-spend");
+		expect(limit.label).toBe("Key Spend (customer-4711)");
+		expect(limit.scope).toEqual({ provider: PROVIDER_ID, windowId: "monthly" });
+		expect(limit.window).toEqual({ id: "monthly", label: "Monthly", resetsAt: Date.UTC(2027, 0, 1) });
+		expect(limit.amount).toEqual({
+			unit: "usd",
+			used: 3.12,
+			limit: 25,
+			remaining: 21.88,
+			usedFraction: 3.12 / 25,
+			remainingFraction: 1 - 3.12 / 25,
+		});
+		expect(limit.status).toBe("ok");
+		expect(report?.notes).toEqual(["Key rate limit: 300 req/1m"]);
+		expect(report?.metadata).toEqual({ accountId: "customer-4711" });
+		expect(rawRecord(report)?.key).toEqual(keyPayload);
+		expect(rawRecord(report)?.usage).toBeUndefined();
+	});
+
+	test("maps daily, weekly, monthly, and lifetime spend limits with status thresholds", async () => {
+		const cases = [
+			{
+				reset: "daily",
+				used: 3,
+				limit: 25,
+				remaining: 22,
+				status: "ok",
+				window: { id: "daily", label: "Daily", resetsAt: Date.UTC(2026, 11, 28), durationMs: 86_400_000 },
+			},
+			{
+				reset: "weekly",
+				used: 8,
+				limit: 10,
+				remaining: 2,
+				status: "warning",
+				window: { id: "weekly", label: "Weekly", resetsAt: Date.UTC(2026, 11, 28), durationMs: 7 * 86_400_000 },
+			},
+			{
+				reset: "monthly",
 				used: 10,
 				limit: 10,
 				remaining: 0,
-				usedFraction: 1,
-				remainingFraction: 0,
-				unit: "usd",
+				status: "exhausted",
+				window: { id: "monthly", label: "Monthly", resetsAt: Date.UTC(2027, 0, 1) },
 			},
-		});
-		expect(report?.notes?.[0]).toContain("DeepSeek Pass");
+			{
+				reset: "lifetime",
+				used: 1,
+				limit: 5,
+				remaining: 4,
+				status: "ok",
+				window: { id: "lifetime", label: "Lifetime" },
+			},
+			{
+				reset: null,
+				used: 1,
+				limit: 5,
+				remaining: 4,
+				status: "ok",
+				window: { id: "lifetime", label: "Lifetime" },
+			},
+		] as const;
+
+		for (const entry of cases) {
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/key")) {
+					return jsonResponse({
+						data: {
+							usage_in_period: entry.used,
+							limit: entry.limit,
+							limit_remaining: entry.remaining,
+							limit_reset: entry.reset,
+						},
+					});
+				}
+				return jsonResponse({}, 404);
+			});
+
+			const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+			const limit = report?.limits[0];
+			expect(limit?.scope).toEqual({ provider: PROVIDER_ID, windowId: entry.window.id });
+			expect(limit?.window).toEqual(entry.window);
+			expect(limit?.status).toBe(entry.status);
+			expect(limit?.amount.used).toBe(entry.used);
+			expect(limit?.amount.limit).toBe(entry.limit);
+			expect(limit?.amount.remaining).toBe(entry.remaining);
+			expect(limit?.amount.usedFraction).toBeCloseTo(entry.used / entry.limit, 10);
+			expect(limit?.amount.remainingFraction).toBeCloseTo(1 - entry.used / entry.limit, 10);
+		}
 	});
 
-	it("reports $0 Pass-only balance with status ok and never exhausted", async () => {
-		const mockFetch = (async (input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url.endsWith("/v1/key")) return new Response("not found", { status: 404 });
-			return jsonResponse({
-				credited_usd: 0,
-				spent_usd: 0,
-				balance_usd: 0,
+	test("derives missing key spend fields and formats the default rate-limit interval", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({
+					data: {
+						usage: 3,
+						limit: 10,
+						limit_reset: "daily",
+						rate_limit: { requests: 60 },
+					},
+				});
+			}
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		const limit = report?.limits[0];
+		expect(limit?.label).toBe("Key Spend");
+		expect(limit?.amount.used).toBe(3);
+		expect(limit?.amount.remaining).toBe(7);
+		expect(limit?.amount.usedFraction).toBeCloseTo(0.3, 10);
+		expect(limit?.amount.remainingFraction).toBeCloseTo(0.7, 10);
+		expect(limit?.status).toBe("ok");
+		expect(report?.notes).toEqual(["Key rate limit: 60 req/1m"]);
+
+		const overLimit = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { usage_in_period: 15, limit: 10, limit_reset: "daily" } });
+			}
+			return jsonResponse({}, 404);
+		});
+		const clamped = await fetchRouterPlusUsage(usageParams(), { fetch: overLimit.fetchImpl }, NOW);
+		const clampedLimit = clamped?.limits[0];
+		expect(clampedLimit?.amount.remaining).toBe(0);
+		expect(clampedLimit?.amount.usedFraction).toBe(1);
+		expect(clampedLimit?.amount.remainingFraction).toBe(0);
+		expect(clampedLimit?.status).toBe("exhausted");
+		expect(clamped?.notes).toBeUndefined();
+	});
+
+	test("reports the key rate limit even when the key has no spend limit", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { rate_limit: { requests: 300, interval: "1m" } } });
+			}
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 0, credited_usd: 0, spent_usd: 0 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+
+		expect(report?.limits.map(limit => limit.id)).toEqual(["routerplus:balance"]);
+		expect(report?.notes).toEqual(["Key rate limit: 300 req/1m"]);
+	});
+
+	test("reports $0 prepaid credits as warning, never exhausted", async () => {
+		const usagePayload = { balance_usd: 0, credited_usd: 10, spent_usd: 10, recent_attempts: [] };
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse(usagePayload);
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+
+		expect(report?.limits).toEqual([
+			{
+				id: "routerplus:credits",
+				label: "RouterPlus Credits",
+				scope: { provider: PROVIDER_ID, shared: true },
+				amount: {
+					unit: "usd",
+					used: 10,
+					limit: 10,
+					remaining: 0,
+					usedFraction: 1,
+					remainingFraction: 0,
+				},
+				status: "warning",
+			},
+		]);
+		expect(report?.notes).toHaveLength(1);
+		expect(report?.notes?.[0]).toBe(
+			"Prepaid credits: $0.00 remaining, $10.00 spent of $10.00. DeepSeek Pass allowance is tracked separately in RouterPlus Console.",
+		);
+		expect(rawRecord(report)?.usage).toEqual(usagePayload);
+		expect(rawRecord(report)?.key).toBeUndefined();
+	});
+
+	test("reports healthy, high-usage, and null-balance prepaid credits", async () => {
+		const cases = [
+			{ balance_usd: 4.5, credited_usd: 10, spent_usd: 5.5, remaining: 4.5, usedFraction: 0.55, status: "ok" },
+			{ balance_usd: 2, credited_usd: 10, spent_usd: 8, remaining: 2, usedFraction: 0.8, status: "warning" },
+			{ balance_usd: null, credited_usd: 10, spent_usd: 4, remaining: 6, usedFraction: 0.4, status: "ok" },
+		] as const;
+
+		for (const entry of cases) {
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) return jsonResponse(entry);
+				return jsonResponse({}, 404);
 			});
-		}) as typeof fetch;
+			const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+			const limit = report?.limits[0];
+			expect(limit?.id).toBe("routerplus:credits");
+			expect(limit?.amount.used).toBe(entry.spent_usd);
+			expect(limit?.amount.limit).toBe(entry.credited_usd);
+			expect(limit?.amount.remaining).toBe(entry.remaining);
+			expect(limit?.amount.usedFraction).toBeCloseTo(entry.usedFraction, 10);
+			expect(limit?.amount.remainingFraction).toBeCloseTo(1 - entry.usedFraction, 10);
+			expect(limit?.status).toBe(entry.status);
+		}
+	});
+
+	test("reports $0 Pass-only balance as ok", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 0, credited_usd: 0, spent_usd: 0 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+
+		expect(report?.limits).toEqual([
+			{
+				id: "routerplus:balance",
+				label: "RouterPlus Balance",
+				scope: { provider: PROVIDER_ID, shared: true },
+				amount: { unit: "usd", remaining: 0 },
+				status: "ok",
+				notes: ["Prepaid balance: $0.00 (DeepSeek Pass allowance is tracked in RouterPlus Console)"],
+			},
+		]);
+		expect(report?.notes).toBeUndefined();
+	});
+
+	test("degrades when one or both endpoints fail", async () => {
+		const keyOnly = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse({ data: { limit: 5, usage_in_period: 1 } });
+			return jsonResponse({}, 500);
+		});
+		const keyReport = await fetchRouterPlusUsage(usageParams(), { fetch: keyOnly.fetchImpl }, NOW);
+		expect(keyReport?.limits.map(limit => limit.id)).toEqual(["routerplus:key-spend"]);
+		expect(keyReport?.notes).toBeUndefined();
+
+		const bothHttpFail = recordingFetch(() => jsonResponse({ error: { message: "down" } }, 500));
+		expect(await fetchRouterPlusUsage(usageParams(), { fetch: bothHttpFail.fetchImpl }, NOW)).toBeNull();
+
+		const bothNetworkFail = recordingFetch(() => {
+			throw new TypeError("network down");
+		});
+		expect(await fetchRouterPlusUsage(usageParams(), { fetch: bothNetworkFail.fetchImpl }, NOW)).toBeNull();
+	});
+
+	test("requires a credential and matching provider before fetching", async () => {
+		const { fetchImpl, calls } = recordingFetch(() => jsonResponse({ balance_usd: 1, credited_usd: 2, spent_usd: 1 }));
+
+		expect(
+			await fetchRouterPlusUsage(usageParams({ provider: "openrouter" }), { fetch: fetchImpl }, NOW),
+		).toBeNull();
+		expect(
+			await fetchRouterPlusUsage(usageParams({ credential: {} }), { fetch: fetchImpl }, NOW),
+		).toBeNull();
+		expect(
+			await fetchRouterPlusUsage(usageParams({ credential: { apiKey: "   " } }), { fetch: fetchImpl }, NOW),
+		).toBeNull();
+		expect(calls).toHaveLength(0);
+	});
+
+	test("honors regional baseUrl and accessToken credentials", async () => {
+		const controller = new AbortController();
+		const { fetchImpl, calls } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 2, credited_usd: 5, spent_usd: 3 });
+			return jsonResponse({}, 404);
+		});
 
 		const report = await fetchRouterPlusUsage(
-			{ provider: PROVIDER_ID, credential: { type: "api_key", apiKey: "tm_vk_pass" } },
-			{ fetch: mockFetch },
-			now,
-		);
-
-		expect(report?.limits).toHaveLength(1);
-		expect(report?.limits[0]).toMatchObject({
-			id: "routerplus:balance",
-			label: "RouterPlus Balance",
-			status: "ok",
-			amount: { used: 0, remaining: 0, unit: "usd" },
-		});
-		expect(report?.limits[0].notes?.[0]).toContain("DeepSeek Pass");
-	});
-
-	it("respects regional baseUrl override and returns null when both endpoints fail or credential is missing", async () => {
-		const seenUrls: string[] = [];
-		const failingFetch = (async (input: string | URL | Request) => {
-			seenUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-			return new Response("error", { status: 404 });
-		}) as typeof fetch;
-
-		const nullReport = await fetchRouterPlusUsage(
-			{
-				provider: PROVIDER_ID,
+			usageParams({
 				baseUrl: "https://api-in.routerplus.com/v1/",
-				credential: { type: "api_key", apiKey: "tm_vk_in" },
-			},
-			{ fetch: failingFetch },
-			now,
+				credential: { accessToken: "tm_vk_region" },
+				signal: controller.signal,
+			}),
+			{ fetch: fetchImpl },
+			NOW,
 		);
-		expect(nullReport).toBeNull();
-		expect(seenUrls.sort()).toEqual([
+
+		expect(calls.map(call => call.url).sort()).toEqual([
 			"https://api-in.routerplus.com/v1/key",
 			"https://api-in.routerplus.com/v1/usage",
 		]);
+		expect(calls.every(call => call.signal === controller.signal)).toBe(true);
+		expect(calls.every(call => call.headers.authorization === "Bearer tm_vk_region")).toBe(true);
+		expect(report?.limits[0]?.id).toBe("routerplus:credits");
+	});
 
+	test("routerplusUsageProvider advertises metadata, supports checks, and delegates fetchUsage", async () => {
+		expect(routerplusUsageProvider.id).toBe("routerplus");
+		expect(routerplusUsageProvider.cacheVersion).toBe(2);
+		expect(routerplusUsageProvider.validatesCredentials).toBe(true);
+		expect(routerplusUsageProvider.supports?.(usageParams())).toBe(true);
 		expect(
-			await fetchRouterPlusUsage(
-				{ provider: PROVIDER_ID, credential: { type: "api_key" } },
-				{ fetch: failingFetch },
-				now,
-			),
-		).toBeNull();
-
-		expect(
-			routerplusUsageProvider.supports?.({
-				provider: PROVIDER_ID,
-				credential: { type: "api_key", apiKey: "tm_vk_1" },
-			}),
+			routerplusUsageProvider.supports?.(usageParams({ credential: { accessToken: "tm_vk_oauth" } })),
 		).toBe(true);
+		expect(routerplusUsageProvider.supports?.(usageParams({ provider: "openrouter" }))).toBe(false);
+		expect(routerplusUsageProvider.supports?.(usageParams({ credential: {} }))).toBe(false);
+
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 1, credited_usd: 2, spent_usd: 1 });
+			return jsonResponse({}, 404);
+		});
+		const report = await routerplusUsageProvider.fetchUsage(usageParams(), { fetch: fetchImpl });
+		expect(report?.provider).toBe(PROVIDER_ID);
 		expect(
-			routerplusUsageProvider.supports?.({
-				provider: "other",
-				credential: { type: "api_key", apiKey: "tm_vk_1" },
-			}),
+			await routerplusUsageProvider.fetchUsage(usageParams({ provider: "other" }), { fetch: fetchImpl }),
+		).toBeNull();
+	});
+
+	test("reports overdrawn negative balance as remaining-only warning", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: -0.25, credited_usd: 0, spent_usd: 0 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		const limit = report?.limits[0];
+		expect(limit?.id).toBe("routerplus:balance");
+		expect(limit?.amount).toEqual({ unit: "usd", remaining: -0.25 });
+		expect(limit?.status).toBe("warning");
+		expect(limit?.notes).toEqual([
+			"Prepaid balance: -$0.25 (DeepSeek Pass allowance is tracked in RouterPlus Console)",
+		]);
+	});
+
+	test("keeps balance remaining-only and records spent amount in notes", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 1.5, credited_usd: 0, spent_usd: 2.25 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		const limit = report?.limits[0];
+		expect(limit?.id).toBe("routerplus:balance");
+		expect(limit?.amount).toEqual({ unit: "usd", remaining: 1.5 });
+		expect(limit?.status).toBe("ok");
+		expect(limit?.notes).toEqual([
+			"Prepaid balance: $1.50 ($2.25 spent; DeepSeek Pass allowance is tracked in RouterPlus Console)",
+		]);
+	});
+
+	test("reports uncapped key spend for workspace-scoped keys", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { limit: null, usage: 4.25, label: "ws-key" } });
+			}
+			if (url.endsWith("/v1/usage")) {
+				return jsonResponse({ balance_usd: null, credited_usd: null, spent_usd: null });
+			}
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		expect(report?.limits).toEqual([
+			{
+				id: "routerplus:key-spend",
+				label: "Key Spend (ws-key)",
+				scope: { provider: PROVIDER_ID },
+				amount: { unit: "usd", used: 4.25 },
+				status: "ok",
+			},
+		]);
+		expect(report?.metadata).toEqual({ accountId: "ws-key" });
+	});
+
+	test("emits uncapped key spend alongside balance only when spend is positive", async () => {
+		const positive = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse({ data: { limit: null, usage: 4.25, label: "ws-key" } });
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 0, credited_usd: 0, spent_usd: 0 });
+			return jsonResponse({}, 404);
+		});
+		const positiveReport = await fetchRouterPlusUsage(usageParams(), { fetch: positive.fetchImpl }, NOW);
+		expect(positiveReport?.limits.map(limit => limit.id)).toEqual(["routerplus:key-spend", "routerplus:balance"]);
+		expect(positiveReport?.limits[0]?.amount).toEqual({ unit: "usd", used: 4.25 });
+		expect(positiveReport?.limits[1]?.amount).toEqual({ unit: "usd", remaining: 0 });
+
+		const zero = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse({ data: { limit: null, usage: 0, label: "ws-key" } });
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 0, credited_usd: 0, spent_usd: 0 });
+			return jsonResponse({}, 404);
+		});
+		const zeroReport = await fetchRouterPlusUsage(usageParams(), { fetch: zero.fetchImpl }, NOW);
+		expect(zeroReport?.limits.map(limit => limit.id)).toEqual(["routerplus:balance"]);
+	});
+
+	test("adds key expiry notes only for valid timestamps", async () => {
+		const valid = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { limit: 5, usage_in_period: 1, expires_at: "2027-03-15T12:34:56Z" } });
+			}
+			return jsonResponse({}, 404);
+		});
+		const validReport = await fetchRouterPlusUsage(usageParams(), { fetch: valid.fetchImpl }, NOW);
+		expect(validReport?.notes).toEqual(["Key expires: 2027-03-15"]);
+
+		const invalid = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { limit: 5, usage_in_period: 1, expires_at: "not-a-date" } });
+			}
+			return jsonResponse({}, 404);
+		});
+		const invalidReport = await fetchRouterPlusUsage(usageParams(), { fetch: invalid.fetchImpl }, NOW);
+		expect(invalidReport?.notes).toBeUndefined();
+	});
+
+	test("rejects the unresolved TM_API_KEY fallback literal", async () => {
+		const { fetchImpl, calls } = recordingFetch(() => jsonResponse({ balance_usd: 1, credited_usd: 2, spent_usd: 1 }));
+		const literalParams = usageParams({ credential: { apiKey: "TM_API_KEY" } });
+
+		expect(routerplusUsageProvider.supports?.(literalParams)).toBe(false);
+		expect(
+			routerplusUsageProvider.supports?.(usageParams({ credential: { accessToken: "TM_API_KEY" } })),
 		).toBe(false);
+		expect(await fetchRouterPlusUsage(literalParams, { fetch: fetchImpl }, NOW)).toBeNull();
+		expect(calls).toHaveLength(0);
+
+		const modelsFetch = recordingFetch(url => {
+			expect(url).toBe(PUBLIC_MODELS_URL);
+			return jsonResponse({ models: [PASS_CATALOG] });
+		});
+		const models = await fetchRouterPlusModels("TM_API_KEY", modelsFetch.fetchImpl);
+		expect(models).toHaveLength(1);
+		expect(modelsFetch.calls.map(call => call.url)).toEqual([PUBLIC_MODELS_URL]);
+	});
+
+	test("throws RouterPlusAuthError when both endpoints reject the key", async () => {
+		const unauthorized = recordingFetch(() =>
+			jsonResponse({ error: { message: "missing or invalid API key" } }, 401),
+		);
+		const error401 = await fetchRouterPlusUsage(usageParams(), { fetch: unauthorized.fetchImpl }, NOW).catch(
+			error => error,
+		);
+		expect(error401).toBeInstanceOf(RouterPlusAuthError);
+		expect(error401.status).toBe(401);
+		expect(error401.message).toBe("missing or invalid API key");
+
+		const forbidden = recordingFetch(() =>
+			jsonResponse({ error: { message: "This key belongs to another region." } }, 403),
+		);
+		const error403 = await fetchRouterPlusUsage(usageParams(), { fetch: forbidden.fetchImpl }, NOW).catch(
+			error => error,
+		);
+		expect(error403).toBeInstanceOf(RouterPlusAuthError);
+		expect(error403.status).toBe(403);
+		expect(error403.message).toBe("This key belongs to another region.");
+
+		const usageUnauthorized = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ error: { message: "key revoked" } }, 401);
+			return jsonResponse({ error: { message: "not found" } }, 404);
+		});
+		const errorUsage = await fetchRouterPlusUsage(
+			usageParams(),
+			{ fetch: usageUnauthorized.fetchImpl },
+			NOW,
+		).catch(error => error);
+		expect(errorUsage).toBeInstanceOf(RouterPlusAuthError);
+		expect(errorUsage.status).toBe(401);
+		expect(errorUsage.message).toBe("key revoked");
+
+		const nonJson = recordingFetch(() => new Response("unauthorized", { status: 401 }));
+		const errorNonJson = await fetchRouterPlusUsage(usageParams(), { fetch: nonJson.fetchImpl }, NOW).catch(
+			error => error,
+		);
+		expect(errorNonJson).toBeInstanceOf(RouterPlusAuthError);
+		expect(errorNonJson.status).toBe(401);
+		expect(errorNonJson.message).toBe("RouterPlus rejected this key (HTTP 401)");
+	});
+
+	test("degrades gracefully when only one endpoint rejects the key", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse({ error: { message: "forbidden" } }, 401);
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 1, credited_usd: 2, spent_usd: 1 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		expect(report?.limits.map(limit => limit.id)).toEqual(["routerplus:credits"]);
+	});
+
+	test("invokes onRateLimit with the retry-after header on 429", async () => {
+		const rateLimits: (string | null)[] = [];
+		const bothLimited = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+					status: 429,
+					headers: { "content-type": "application/json", "retry-after": "30" },
+				});
+			}
+			return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+				status: 429,
+				headers: { "content-type": "application/json", "retry-after": "45" },
+			});
+		});
+		const bothReport = await fetchRouterPlusUsage(
+			usageParams(),
+			{ fetch: bothLimited.fetchImpl, onRateLimit: retryAfter => rateLimits.push(retryAfter) },
+			NOW,
+		);
+		expect(bothReport).toBeNull();
+		expect(rateLimits).toEqual(["30"]);
+
+		rateLimits.length = 0;
+		const keyNoHeader = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return new Response("slow down", { status: 429 });
+			return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+				status: 429,
+				headers: { "content-type": "application/json", "retry-after": "45" },
+			});
+		});
+		await fetchRouterPlusUsage(
+			usageParams(),
+			{ fetch: keyNoHeader.fetchImpl, onRateLimit: retryAfter => rateLimits.push(retryAfter) },
+			NOW,
+		);
+		expect(rateLimits).toEqual(["45"]);
+
+		rateLimits.length = 0;
+		const usageLimited = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) return jsonResponse({ error: { message: "down" } }, 500);
+			return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+				status: 429,
+				headers: { "content-type": "application/json", "retry-after": "45" },
+			});
+		});
+		const usageReport = await fetchRouterPlusUsage(
+			usageParams(),
+			{ fetch: usageLimited.fetchImpl, onRateLimit: retryAfter => rateLimits.push(retryAfter) },
+			NOW,
+		);
+		expect(usageReport).toBeNull();
+		expect(rateLimits).toEqual(["45"]);
+
+		rateLimits.length = 0;
+		const noHeader = recordingFetch(() => new Response("slow down", { status: 429 }));
+		await fetchRouterPlusUsage(
+			usageParams(),
+			{ fetch: noHeader.fetchImpl, onRateLimit: retryAfter => rateLimits.push(retryAfter) },
+			NOW,
+		);
+		expect(rateLimits).toEqual([null]);
 	});
 });
 
-describe("index.ts omp extension entrypoint", () => {
-	it("registers routerplus provider and handles oauth.login flows", async () => {
-		let registeredId = "";
-		let registeredConfig: Record<string, any> | undefined;
+type OAuthCallbacks = {
+	onAuth(event: { url?: string; instructions?: string }): void;
+	onPrompt(prompt: { message?: string; placeholder?: string; secret?: boolean }): Promise<string>;
+	fetch?: typeof fetch;
+};
 
-		const stubPi = {
-			registerProvider(id: string, config: Record<string, any>) {
-				registeredId = id;
-				registeredConfig = config;
-			},
-		};
+interface RegisteredProviderConfig {
+	baseUrl: string;
+	api: string;
+	apiKey: string;
+	compat: Record<string, unknown>;
+	oauth: { name: string; login(callbacks: OAuthCallbacks): Promise<string> };
+	usage: {
+		id: string;
+		cacheVersion?: number;
+		validatesCredentials?: boolean;
+		fetchUsage(
+			params: RouterPlusUsageFetchParams,
+			ctx: RouterPlusUsageFetchContext,
+		): Promise<RouterPlusUsageReport | null>;
+	};
+	models: RouterPlusModel[];
+	fetchDynamicModels(apiKey?: string): Promise<RouterPlusModel[]>;
+}
 
-		routerplus(stubPi as never);
+function loadExtension(): { id?: string; config?: RegisteredProviderConfig } {
+	let id: string | undefined;
+	let config: RegisteredProviderConfig | undefined;
+	routerplus({
+		registerProvider(providerId: string, providerConfig: RegisteredProviderConfig) {
+			id = providerId;
+			config = providerConfig;
+		},
+	} as never);
+	return { id, config };
+}
 
-		expect(registeredId).toBe(PROVIDER_ID);
-		expect(registeredConfig?.baseUrl).toBe(BASE_URL);
-		expect(registeredConfig?.api).toBe("openai-completions");
-		expect(registeredConfig?.apiKey).toBe("TM_API_KEY");
-		expect(registeredConfig?.compat).toEqual({
+describe("routerplus extension entrypoint", () => {
+	test("registers provider, compat, login entry, usage, and fallback model", () => {
+		const { id, config } = loadExtension();
+
+		expect(id).toBe("routerplus");
+		expect(config?.baseUrl).toBe(BASE_URL);
+		expect(config?.api).toBe("openai-completions");
+		expect(config?.apiKey).toBe("TM_API_KEY");
+		expect(config?.compat).toEqual({
 			supportsReasoningEffort: true,
 			thinkingFormat: "openai",
 			reasoningContentField: "reasoning_content",
 			supportsStore: false,
 		});
-		expect(registeredConfig?.oauth?.name).toBe(PROVIDER_NAME);
-		expect(registeredConfig?.usage).toBe(routerplusUsageProvider);
-		expect(registeredConfig?.models).toHaveLength(1);
-		expect(registeredConfig?.models[0].id).toBe(DEEPSEEK_PASS_MODEL_ID);
-		expect(registeredConfig?.models[0].omitMaxOutputTokens).toBe(true);
+		expect(config?.oauth.name).toBe("RouterPlus");
+		expect(config?.usage.id).toBe("routerplus");
+		expect(config?.usage.cacheVersion).toBe(2);
+		expect(config?.usage.validatesCredentials).toBe(true);
+		expect(config?.models).toEqual([DEEPSEEK_PASS_FALLBACK_MODEL]);
+	});
 
-		// Empty key cancels without calling fetch
+	test("login opens the console and returns an empty string for an empty key", async () => {
+		const { config } = loadExtension();
+		const authEvents: unknown[] = [];
+		const prompts: unknown[] = [];
 		let fetchCalled = false;
-		const emptyResult = await registeredConfig!.oauth.login({
-			onAuth() {},
-			async onPrompt() {
+
+		const key = await config!.oauth.login({
+			onAuth(event) {
+				authEvents.push(event);
+			},
+			async onPrompt(prompt) {
+				prompts.push(prompt);
 				return "   ";
 			},
 			fetch: (async () => {
 				fetchCalled = true;
-				return jsonResponse({});
+				throw new Error("empty key should not be validated");
 			}) as typeof fetch,
 		});
-		expect(emptyResult).toBe("");
+
+		expect(key).toBe("");
+		expect(authEvents).toEqual([
+			{
+				url: CONSOLE_KEYS_URL,
+				instructions:
+					"Create or copy a RouterPlus API key (any key in your org uses DeepSeek Pass), then paste it below.",
+			},
+		]);
+		expect(prompts).toEqual([
+			{
+				message: "RouterPlus API key (Console → API keys)",
+				placeholder: "tm_vk_...",
+				secret: true,
+			},
+		]);
 		expect(fetchCalled).toBe(false);
+	});
 
-		// Valid key opens Console URL, prompts, validates, and returns trimmed key
-		let authPayload: { url: string; instructions: string } | undefined;
-		let promptPayload: { message: string; placeholder?: string; secret?: boolean } | undefined;
-		const validResult = await registeredConfig!.oauth.login({
-			onAuth(info: { url: string; instructions: string }) {
-				authPayload = info;
+	test("login trims and validates the pasted key", async () => {
+		const { config } = loadExtension();
+		const { fetchImpl, calls } = recordingFetch(() => jsonResponse({ data: [PASS_DESCRIPTOR] }));
+
+		const key = await config!.oauth.login({
+			onAuth() {},
+			async onPrompt() {
+				return "  tm_vk_valid  ";
 			},
-			async onPrompt(opts: { message: string; placeholder?: string; secret?: boolean }) {
-				promptPayload = opts;
-				return "  tm_vk_good_key  ";
-			},
-			fetch: (async () => jsonResponse({ data: [] }, 200)) as typeof fetch,
+			fetch: fetchImpl,
 		});
-		expect(authPayload?.url).toBe(CONSOLE_KEYS_URL);
-		expect(promptPayload?.secret).toBe(true);
-		expect(promptPayload?.placeholder).toBe("tm_vk_...");
-		expect(validResult).toBe("tm_vk_good_key");
 
-		// Invalid key throws RouterPlus error message
+		expect(key).toBe("tm_vk_valid");
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe(`${BASE_URL}/models?output_modalities=text`);
+		expect(calls[0].headers.authorization).toBe("Bearer tm_vk_valid");
+	});
+
+	test("login surfaces validation failures", async () => {
+		const { config } = loadExtension();
+		const { fetchImpl } = recordingFetch(() =>
+			jsonResponse(
+				{ error: { code: "wrong_region", message: "Use https://api-in.routerplus.com/v1 instead." } },
+				403,
+			),
+		);
+
 		await expect(
-			registeredConfig!.oauth.login({
+			config!.oauth.login({
 				onAuth() {},
 				async onPrompt() {
-					return "tm_vk_invalid";
+					return "tm_vk_wrong_region";
 				},
-				fetch: (async () =>
-					jsonResponse({ error: { message: "invalid API key" } }, 401)) as typeof fetch,
+				fetch: fetchImpl,
 			}),
-		).rejects.toThrow("invalid API key");
+		).rejects.toThrow("Use https://api-in.routerplus.com/v1 instead.");
+	});
+
+	test("fetchDynamicModels returns the host-shaped live Pass model", async () => {
+		const { config } = loadExtension();
+		const { fetchImpl } = recordingFetch(url =>
+			url === PUBLIC_MODELS_URL
+				? jsonResponse({ models: [PASS_CATALOG] })
+				: jsonResponse({ data: [PASS_DESCRIPTOR] }),
+		);
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = fetchImpl;
+		try {
+			const models = await config!.fetchDynamicModels(undefined);
+			expect(models).toHaveLength(1);
+			expect(models[0].id).toBe(DEEPSEEK_PASS_MODEL_ID);
+			expect(models[0].maxTokens).toBe(943_718);
+			expect(models[0].omitMaxOutputTokens).toBe(true);
+			expect(models[0].thinking).toEqual({
+				mode: "effort",
+				efforts: ["low", "high", "max"],
+				defaultLevel: "high",
+			});
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	test("usage.fetchUsage delegates to the usage provider", async () => {
+		const { config } = loadExtension();
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) return jsonResponse({ balance_usd: 1, credited_usd: 2, spent_usd: 1 });
+			return jsonResponse({}, 404);
+		});
+
+		const report = await config!.usage.fetchUsage(usageParams(), { fetch: fetchImpl });
+		expect(report?.limits[0]?.id).toBe("routerplus:credits");
+	});
+
+	test("usage.fetchUsage rethrows RouterPlusAuthError when host ProviderHttpError is unavailable", async () => {
+		mock.module("@oh-my-pi/pi-ai/error", () => ({}));
+		mock.module("@oh-my-pi/pi-ai", () => ({}));
+		const { config } = loadExtension();
+		const { fetchImpl } = recordingFetch(() =>
+			jsonResponse({ error: { message: "missing or invalid API key" } }, 401),
+		);
+
+		const error = await config!.usage
+			.fetchUsage(usageParams(), { fetch: fetchImpl })
+			.catch(caught => caught);
+		expect(error).toBeInstanceOf(RouterPlusAuthError);
+		expect(error.status).toBe(401);
+		expect(error.message).toBe("missing or invalid API key");
+	});
+
+	test("usage.fetchUsage bridges RouterPlusAuthError to host ProviderHttpError", async () => {
+		class FakeProviderHttpError extends Error {
+			readonly status: number;
+			constructor(message: string, status: number) {
+				super(message);
+				this.name = "ProviderHttpError";
+				this.status = status;
+			}
+		}
+		mock.module("@oh-my-pi/pi-ai/error", () => ({ ProviderHttpError: FakeProviderHttpError }));
+		mock.module("@oh-my-pi/pi-ai", () => ({}));
+		const { config } = loadExtension();
+		const { fetchImpl } = recordingFetch(() =>
+			jsonResponse({ error: { message: "This key belongs to another region." } }, 403),
+		);
+
+		const error = await config!.usage
+			.fetchUsage(usageParams(), { fetch: fetchImpl })
+			.catch(caught => caught);
+		expect(error).toBeInstanceOf(FakeProviderHttpError);
+		expect(error.status).toBe(403);
+		expect(error.message).toBe("This key belongs to another region.");
 	});
 });

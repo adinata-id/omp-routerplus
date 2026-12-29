@@ -2,4 +2,4 @@
 
 ## 0.1.0
 
-- Initial release: RouterPlus DeepSeek Pass (`deepseek/deepseek-v4.1-flash-1214`) provider, `/login` API-key flow, live catalog discovery with offline fallback, and `omp usage` reporting.
+- Initial release: RouterPlus DeepSeek Pass provider, `/login` API-key entry, live catalog discovery, offline fallback, and `omp usage` reporting.

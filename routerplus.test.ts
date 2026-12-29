@@ -1,23 +1,45 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import routerplus from "./index";
 import {
 	BASE_URL,
 	buildDeepSeekPassModel,
+	CONSOLE_BILLING_URL,
 	CONSOLE_KEYS_URL,
 	DEEPSEEK_PASS_FALLBACK_MODEL,
 	DEEPSEEK_PASS_MODEL_ID,
 	FALLBACK_MODELS,
 	fetchRouterPlusModels,
-	fetchRouterPlusUsage,
+	fetchRouterPlusUsage as fetchRouterPlusUsageRaw,
+	formatCompactTokens,
+	formatUsd,
+	mergePassState,
 	nextUtcResetMs,
+	PASS_PLAN_ENV,
+	PASS_RENEWAL_DAY_ENV,
+	PASS_STATE_PATH_ENV,
+	parsePassPlanId,
+	parseRenewalDay,
+	passBillingPeriod,
 	PROVIDER_ID,
 	PUBLIC_MODELS_URL,
+	readPassState,
+	resolvePassStatePath,
+	ROUTERPLUS_PASS_PLANS,
 	RouterPlusAuthError,
 	routerplusUsageProvider,
+	runPassConfigCommand,
+	summarizePassAttempts,
 	validateApiKey,
+	writePassState,
 	type RouterPlusModel,
-	type RouterPlusUsageFetchParams,
+	type RouterPlusPassAttemptEntry,
+	type RouterPlusPassState,
 	type RouterPlusUsageFetchContext,
+	type RouterPlusUsageFetchParams,
+	type RouterPlusUsageOptions,
 	type RouterPlusUsageReport,
 } from "./routerplus";
 
@@ -56,12 +78,46 @@ const PASS_CATALOG = {
 
 const NOW = Date.UTC(2026, 11, 27, 12, 0, 0);
 
+let providerStateDir: string;
+let savedPassEnv: Record<string, string | undefined>;
+
+beforeAll(() => {
+	providerStateDir = mkdtempSync(join(tmpdir(), "routerplus-provider-"));
+	savedPassEnv = {
+		[PASS_PLAN_ENV]: process.env[PASS_PLAN_ENV],
+		[PASS_RENEWAL_DAY_ENV]: process.env[PASS_RENEWAL_DAY_ENV],
+		[PASS_STATE_PATH_ENV]: process.env[PASS_STATE_PATH_ENV],
+	};
+	delete process.env[PASS_PLAN_ENV];
+	delete process.env[PASS_RENEWAL_DAY_ENV];
+	process.env[PASS_STATE_PATH_ENV] = join(providerStateDir, "state.json");
+});
+
+afterAll(() => {
+	for (const [key, value] of Object.entries(savedPassEnv)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	rmSync(providerStateDir, { recursive: true, force: true });
+});
+
 function usageParams(overrides: Partial<RouterPlusUsageFetchParams> = {}): RouterPlusUsageFetchParams {
 	return {
 		provider: PROVIDER_ID,
 		credential: { type: "api_key", apiKey: "tm_vk_test" },
 		...overrides,
 	};
+}
+
+const ISOLATED_OPTIONS: RouterPlusUsageOptions = { statePath: null, env: {} };
+
+function fetchRouterPlusUsage(
+	params: RouterPlusUsageFetchParams,
+	ctx: RouterPlusUsageFetchContext,
+	now: number = NOW,
+	options: RouterPlusUsageOptions = ISOLATED_OPTIONS,
+): Promise<RouterPlusUsageReport | null> {
+	return fetchRouterPlusUsageRaw(params, ctx, now, options);
 }
 
 function rawRecord(report: RouterPlusUsageReport | null): Record<string, unknown> | undefined {
@@ -574,7 +630,9 @@ describe("fetchRouterPlusUsage", () => {
 				scope: { provider: PROVIDER_ID, shared: true },
 				amount: { unit: "usd", remaining: 0 },
 				status: "ok",
-				notes: ["Prepaid balance: $0.00 (DeepSeek Pass allowance is tracked in RouterPlus Console)"],
+				notes: [
+					"Prepaid balance: $0.00 (DeepSeek Pass allowance is tracked in RouterPlus Console; run /routerplus-pass to configure Pass tracking)",
+				],
 			},
 		]);
 		expect(report?.notes).toBeUndefined();
@@ -641,7 +699,7 @@ describe("fetchRouterPlusUsage", () => {
 
 	test("routerplusUsageProvider advertises metadata, supports checks, and delegates fetchUsage", async () => {
 		expect(routerplusUsageProvider.id).toBe("routerplus");
-		expect(routerplusUsageProvider.cacheVersion).toBe(2);
+		expect(routerplusUsageProvider.cacheVersion).toBe(3);
 		expect(routerplusUsageProvider.validatesCredentials).toBe(true);
 		expect(routerplusUsageProvider.supports?.(usageParams())).toBe(true);
 		expect(
@@ -920,21 +978,34 @@ interface RegisteredProviderConfig {
 	fetchDynamicModels(apiKey?: string): Promise<RouterPlusModel[]>;
 }
 
-function loadExtension(): { id?: string; config?: RegisteredProviderConfig } {
+interface RegisteredCommandConfig {
+	description?: string;
+	handler(args: string, ctx: unknown): Promise<void> | void;
+}
+
+function loadExtension(): {
+	id?: string;
+	config?: RegisteredProviderConfig;
+	commands: Map<string, RegisteredCommandConfig>;
+} {
 	let id: string | undefined;
 	let config: RegisteredProviderConfig | undefined;
+	const commands = new Map<string, RegisteredCommandConfig>();
 	routerplus({
 		registerProvider(providerId: string, providerConfig: RegisteredProviderConfig) {
 			id = providerId;
 			config = providerConfig;
 		},
+		registerCommand(name: string, command: RegisteredCommandConfig) {
+			commands.set(name, command);
+		},
 	} as never);
-	return { id, config };
+	return { id, config, commands };
 }
 
 describe("routerplus extension entrypoint", () => {
 	test("registers provider, compat, login entry, usage, and fallback model", () => {
-		const { id, config } = loadExtension();
+		const { id, config, commands } = loadExtension();
 
 		expect(id).toBe("routerplus");
 		expect(config?.baseUrl).toBe(BASE_URL);
@@ -948,9 +1019,13 @@ describe("routerplus extension entrypoint", () => {
 		});
 		expect(config?.oauth.name).toBe("RouterPlus");
 		expect(config?.usage.id).toBe("routerplus");
-		expect(config?.usage.cacheVersion).toBe(2);
+		expect(config?.usage.cacheVersion).toBe(3);
 		expect(config?.usage.validatesCredentials).toBe(true);
 		expect(config?.models).toEqual([DEEPSEEK_PASS_FALLBACK_MODEL]);
+		expect(commands.has("routerplus-pass")).toBe(true);
+		expect(commands.get("routerplus-pass")?.description).toBe(
+			"Configure RouterPlus Pass tier, renewal day, and Console usage baseline",
+		);
 	});
 
 	test("login opens the console and returns an empty string for an empty key", async () => {
@@ -1103,5 +1178,1279 @@ describe("routerplus extension entrypoint", () => {
 		expect(error).toBeInstanceOf(FakeProviderHttpError);
 		expect(error.status).toBe(403);
 		expect(error.message).toBe("This key belongs to another region.");
+	});
+});
+
+function tempStatePath(): { dir: string; path: string; cleanup: () => void } {
+	const dir = mkdtempSync(join(tmpdir(), "routerplus-pass-"));
+	return {
+		dir,
+		path: join(dir, "state.json"),
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+function passAttempt(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return {
+		request_id: "req_default",
+		at: "2026-12-20T00:00:00Z",
+		deployment: "dep_default",
+		model: DEEPSEEK_PASS_MODEL_ID,
+		price_snapshot_id: "pass:deepseek-v4.1",
+		billing_source: "house",
+		cost_usd: 0,
+		inference_cost_usd: 10,
+		input_tokens: 1000,
+		output_tokens: 500,
+		...overrides,
+	};
+}
+
+describe("Pass helpers", () => {
+	test("parses plan aliases and renewal days", () => {
+		expect(parsePassPlanId("pass")).toBe("pass");
+		expect(parsePassPlanId(" RouterPlus-Pass ")).toBe("pass");
+		expect(parsePassPlanId("standard")).toBe("pass");
+		expect(parsePassPlanId("plus")).toBe("plus");
+		expect(parsePassPlanId("pass-plus")).toBe("plus");
+		expect(parsePassPlanId("routerplus-pass-plus")).toBe("plus");
+		expect(parsePassPlanId("max")).toBe("max");
+		expect(parsePassPlanId("pass-max")).toBe("max");
+		expect(parsePassPlanId("routerplus-pass-max")).toBe("max");
+		expect(parsePassPlanId("pro")).toBeUndefined();
+		expect(parsePassPlanId("")).toBeUndefined();
+		expect(parsePassPlanId(undefined)).toBeUndefined();
+		expect(parsePassPlanId(42)).toBeUndefined();
+
+		expect(parseRenewalDay(1)).toBe(1);
+		expect(parseRenewalDay(31)).toBe(31);
+		expect(parseRenewalDay("15")).toBe(15);
+		expect(parseRenewalDay(" 7 ")).toBe(7);
+		expect(parseRenewalDay(0)).toBeUndefined();
+		expect(parseRenewalDay(32)).toBeUndefined();
+		expect(parseRenewalDay(1.5)).toBeUndefined();
+		expect(parseRenewalDay("1.5")).toBeUndefined();
+		expect(parseRenewalDay("")).toBeUndefined();
+		expect(parseRenewalDay("abc")).toBeUndefined();
+		expect(parseRenewalDay(null)).toBeUndefined();
+		expect(parseRenewalDay(undefined)).toBeUndefined();
+	});
+
+	test("computes UTC billing periods with month-end clamping", () => {
+		const standard = passBillingPeriod(15, Date.UTC(2026, 11, 27, 12));
+		expect(standard).toEqual({
+			periodStart: "2026-12-15",
+			startMs: Date.UTC(2026, 11, 15),
+			resetsAt: Date.UTC(2027, 0, 15),
+			durationMs: 31 * 86_400_000,
+		});
+
+		const beforeRenewal = passBillingPeriod(15, Date.UTC(2026, 11, 10, 12));
+		expect(beforeRenewal.periodStart).toBe("2026-11-15");
+		expect(beforeRenewal.startMs).toBe(Date.UTC(2026, 10, 15));
+		expect(beforeRenewal.resetsAt).toBe(Date.UTC(2026, 11, 15));
+
+		const onRenewal = passBillingPeriod(15, Date.UTC(2026, 11, 15));
+		expect(onRenewal.periodStart).toBe("2026-12-15");
+		expect(onRenewal.resetsAt).toBe(Date.UTC(2027, 0, 15));
+
+		const febBefore = passBillingPeriod(31, Date.UTC(2027, 1, 15));
+		expect(febBefore.periodStart).toBe("2027-01-31");
+		expect(febBefore.resetsAt).toBe(Date.UTC(2027, 1, 28));
+		expect(febBefore.durationMs).toBe(28 * 86_400_000);
+		const febOn = passBillingPeriod(31, Date.UTC(2027, 1, 28));
+		expect(febOn.periodStart).toBe("2027-02-28");
+		expect(febOn.resetsAt).toBe(Date.UTC(2027, 2, 31));
+
+		const leapBefore = passBillingPeriod(31, Date.UTC(2028, 1, 28));
+		expect(leapBefore.periodStart).toBe("2028-01-31");
+		expect(leapBefore.resetsAt).toBe(Date.UTC(2028, 1, 29));
+		const leapOn = passBillingPeriod(31, Date.UTC(2028, 1, 29, 12));
+		expect(leapOn.periodStart).toBe("2028-02-29");
+		expect(leapOn.resetsAt).toBe(Date.UTC(2028, 2, 31));
+
+		const aprilBefore = passBillingPeriod(31, Date.UTC(2026, 3, 15));
+		expect(aprilBefore.periodStart).toBe("2026-03-31");
+		expect(aprilBefore.resetsAt).toBe(Date.UTC(2026, 3, 30));
+		const aprilOn = passBillingPeriod(31, Date.UTC(2026, 3, 30));
+		expect(aprilOn.periodStart).toBe("2026-04-30");
+		expect(aprilOn.resetsAt).toBe(Date.UTC(2026, 4, 31));
+
+		const dayOne = passBillingPeriod(1, Date.UTC(2026, 11, 27, 12));
+		expect(dayOne.periodStart).toBe("2026-12-01");
+		expect(dayOne.resetsAt).toBe(Date.UTC(2027, 0, 1));
+	});
+
+	test("formats USD and compact token counts", () => {
+		expect(formatUsd(0)).toBe("$0.00");
+		expect(formatUsd(-0)).toBe("$0.00");
+		expect(formatUsd(0.0042)).toBe("$0.0042");
+		expect(formatUsd(0.0099)).toBe("$0.0099");
+		expect(formatUsd(0.01)).toBe("$0.01");
+		expect(formatUsd(12.345)).toBe("$12.35");
+		expect(formatUsd(-0.25)).toBe("-$0.25");
+		expect(formatUsd(-0.004)).toBe("-$0.0040");
+		expect(formatUsd(125)).toBe("$125.00");
+
+		expect(formatCompactTokens(0)).toBe("0");
+		expect(formatCompactTokens(512)).toBe("512");
+		expect(formatCompactTokens(999)).toBe("999");
+		expect(formatCompactTokens(1000)).toBe("1.0K");
+		expect(formatCompactTokens(85_400)).toBe("85.4K");
+		expect(formatCompactTokens(1_200_000)).toBe("1.2M");
+	});
+
+	test("summarizes Pass attempts from recent_attempts", () => {
+		const payload = {
+			recent_attempts: [
+				{
+					request_id: "req_1",
+					at: "2026-12-27T10:00:00Z",
+					deployment: "dep_1",
+					model: DEEPSEEK_PASS_MODEL_ID,
+					price_snapshot_id: "pass:deepseek-v4.1",
+					billing_source: "house",
+					cost_usd: 0,
+					inference_cost_usd: 0.42,
+					input_tokens: 12_000,
+					output_tokens: 3_400,
+				},
+				{
+					at: "2026-12-27T10:05:00Z",
+					model: DEEPSEEK_PASS_MODEL_ID,
+					billing_source: "house",
+					cost_usd: 0,
+					inference_cost_usd: 0.08,
+					input_tokens: 1_000,
+					output_tokens: 500,
+				},
+				{
+					request_id: "req_paid",
+					at: "2026-12-27T10:10:00Z",
+					model: DEEPSEEK_PASS_MODEL_ID,
+					price_snapshot_id: "standard:deepseek-v4.1",
+					billing_source: "customer",
+					cost_usd: 0.5,
+					inference_cost_usd: 0.5,
+					input_tokens: 2_000,
+					output_tokens: 1_000,
+				},
+				{
+					request_id: "req_unsettled",
+					at: "2026-12-27T10:15:00Z",
+					price_snapshot_id: "pass:deepseek-v4.1",
+					inference_cost_usd: null,
+				},
+				{
+					request_id: "req_other_house",
+					at: "2026-12-27T10:20:00Z",
+					model: "other/model",
+					billing_source: "house",
+					cost_usd: 0,
+					inference_cost_usd: 0.2,
+				},
+				{
+					request_id: "req_no_at",
+					price_snapshot_id: "pass:deepseek-v4.1",
+					inference_cost_usd: 0.05,
+					input_tokens: 100,
+					output_tokens: 50,
+				},
+			],
+		};
+
+		const summary = summarizePassAttempts(payload);
+		expect(summary.count).toBe(3);
+		expect(summary.totalUsd).toBe(0.55);
+		expect(summary.totalInputTokens).toBe(13_100);
+		expect(summary.totalOutputTokens).toBe(3_950);
+		expect(summary.totalRecentAttempts).toBe(6);
+		expect(summary.attempts).toEqual([
+			{
+				key: "req_1|2026-12-27T10:00:00Z|dep_1|0.42",
+				atMs: Date.parse("2026-12-27T10:00:00Z"),
+				costUsd: 0.42,
+				inputTokens: 12_000,
+				outputTokens: 3_400,
+			},
+			{
+				key: `2026-12-27T10:05:00Z|${DEEPSEEK_PASS_MODEL_ID}|1000|500|0.08`,
+				atMs: Date.parse("2026-12-27T10:05:00Z"),
+				costUsd: 0.08,
+				inputTokens: 1_000,
+				outputTokens: 500,
+			},
+		]);
+
+		expect(summarizePassAttempts(undefined)).toEqual({
+			attempts: [],
+			count: 0,
+			totalUsd: 0,
+			totalInputTokens: 0,
+			totalOutputTokens: 0,
+			totalRecentAttempts: 0,
+		});
+		expect(summarizePassAttempts({ recent_attempts: "nope" }).count).toBe(0);
+	});
+});
+
+describe("Pass state persistence and merging", () => {
+	test("resolves state paths from options, env, and agent dir", () => {
+		expect(resolvePassStatePath({ statePath: null })).toBeNull();
+		expect(resolvePassStatePath({ statePath: "  /tmp/custom.json  " })).toBe("/tmp/custom.json");
+		expect(resolvePassStatePath({ env: { [PASS_STATE_PATH_ENV]: "  /tmp/env.json  " } })).toBe(
+			"/tmp/env.json",
+		);
+		expect(resolvePassStatePath({ env: { PI_CODING_AGENT_DIR: "/tmp/agent" } })).toBe(
+			join("/tmp/agent", "routerplus-pass.json"),
+		);
+		expect(resolvePassStatePath({ env: {} })).toBe(
+			join(homedir(), ".omp", "agent", "routerplus-pass.json"),
+		);
+	});
+
+	test("reads, writes, sanitizes, and degrades on corrupt state files", () => {
+		const temp = tempStatePath();
+		try {
+			expect(readPassState(null)).toEqual({ version: 1, attempts: [] });
+			expect(readPassState(temp.path)).toEqual({ version: 1, attempts: [] });
+
+			const state: RouterPlusPassState = {
+				version: 1,
+				plan: "plus",
+				renewalDay: 15,
+				periodStart: "2026-12-15",
+				baselineUsd: 12.5,
+				baselineAtMs: NOW,
+				archivedUsd: 1.25,
+				attempts: [
+					{
+						key: "a",
+						atMs: NOW,
+						costUsd: 0.5,
+						inputTokens: 100,
+						outputTokens: 50,
+					},
+				],
+			};
+			writePassState(temp.path, state);
+			expect(readPassState(temp.path)).toEqual(state);
+
+			writeFileSync(temp.path, "{not json", "utf8");
+			expect(readPassState(temp.path)).toEqual({ version: 1, attempts: [] });
+
+			writeFileSync(temp.path, JSON.stringify({ version: 2, attempts: [] }), "utf8");
+			expect(readPassState(temp.path)).toEqual({ version: 1, attempts: [] });
+
+			writeFileSync(
+				temp.path,
+				JSON.stringify({
+					version: 1,
+					plan: "bogus",
+					renewalDay: 99,
+					periodStart: "2026-12-15",
+					baselineUsd: -5,
+					baselineAtMs: "not-a-number",
+					archivedUsd: 2,
+					attempts: [
+						{ key: "valid", atMs: NOW, costUsd: 0.25, inputTokens: 10, outputTokens: 5 },
+						{ key: "valid", atMs: NOW + 1, costUsd: 0.5, inputTokens: 20, outputTokens: 10 },
+						{ key: "", atMs: NOW, costUsd: 0.1 },
+						{ key: "bad-cost", atMs: NOW, costUsd: -1 },
+						{ key: "bad-at", atMs: "nope", costUsd: 0.1 },
+						"not-an-object",
+					],
+				}),
+				"utf8",
+			);
+			expect(readPassState(temp.path)).toEqual({
+				version: 1,
+				periodStart: "2026-12-15",
+				archivedUsd: 2,
+				attempts: [{ key: "valid", atMs: NOW, costUsd: 0.25, inputTokens: 10, outputTokens: 5 }],
+			});
+
+			writePassState(null, state);
+			const blocker = join(temp.dir, "blocker");
+			writeFileSync(blocker, "file", "utf8");
+			expect(() => writePassState(join(blocker, "state.json"), state)).not.toThrow();
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("merges in-period attempts, deduplicates, respects baseline, and prunes to 5000", () => {
+		const period = passBillingPeriod(1, NOW);
+		const fresh = mergePassState(
+			{ version: 1, attempts: [] },
+			[
+				{
+					key: "in-1",
+					atMs: Date.UTC(2026, 11, 20),
+					costUsd: 1.5,
+					inputTokens: 100,
+					outputTokens: 50,
+				},
+				{
+					key: "before-period",
+					atMs: Date.UTC(2026, 10, 20),
+					costUsd: 9,
+					inputTokens: 100,
+					outputTokens: 50,
+				},
+				{
+					key: "after-period",
+					atMs: Date.UTC(2027, 0, 1),
+					costUsd: 9,
+					inputTokens: 100,
+					outputTokens: 50,
+				},
+			],
+			1,
+			NOW,
+		);
+		expect(fresh.changed).toBe(true);
+		expect(fresh.trackedUsd).toBe(1.5);
+		expect(fresh.trackedAttempts).toBe(1);
+		expect(fresh.state.periodStart).toBe(period.periodStart);
+		expect(fresh.state.attempts.map(entry => entry.key)).toEqual(["in-1"]);
+
+		const duplicate = mergePassState(
+			fresh.state,
+			[
+				{
+					key: "in-1",
+					atMs: Date.UTC(2026, 11, 20),
+					costUsd: 1.5,
+					inputTokens: 100,
+					outputTokens: 50,
+				},
+			],
+			1,
+			NOW,
+		);
+		expect(duplicate.changed).toBe(false);
+		expect(duplicate.trackedUsd).toBe(1.5);
+		expect(duplicate.trackedAttempts).toBe(1);
+
+		const withBaseline = mergePassState(
+			{
+				version: 1,
+				periodStart: period.periodStart,
+				baselineUsd: 10,
+				baselineAtMs: Date.UTC(2026, 11, 10),
+				attempts: [],
+			},
+			[
+				{
+					key: "at-baseline",
+					atMs: Date.UTC(2026, 11, 10),
+					costUsd: 5,
+					inputTokens: 1,
+					outputTokens: 1,
+				},
+				{
+					key: "after-baseline",
+					atMs: Date.UTC(2026, 11, 11),
+					costUsd: 2,
+					inputTokens: 1,
+					outputTokens: 1,
+				},
+			],
+			1,
+			NOW,
+		);
+		expect(withBaseline.trackedUsd).toBe(12);
+		expect(withBaseline.state.attempts.map(entry => entry.key)).toEqual(["after-baseline"]);
+
+		const rollover = mergePassState(
+			{
+				version: 1,
+				plan: "plus",
+				renewalDay: 15,
+				periodStart: "2026-11-15",
+				baselineUsd: 20,
+				baselineAtMs: Date.UTC(2026, 10, 20),
+				archivedUsd: 3,
+				attempts: [
+					{
+						key: "old",
+						atMs: Date.UTC(2026, 10, 20),
+						costUsd: 4,
+						inputTokens: 1,
+						outputTokens: 1,
+					},
+				],
+			},
+			[],
+			15,
+			Date.UTC(2026, 11, 20),
+		);
+		expect(rollover.changed).toBe(true);
+		expect(rollover.state).toEqual({
+			version: 1,
+			plan: "plus",
+			renewalDay: 15,
+			periodStart: "2026-12-15",
+			attempts: [],
+		});
+		expect(rollover.trackedUsd).toBe(0);
+
+		const many: RouterPlusPassAttemptEntry[] = Array.from({ length: 5001 }, (_, index) => ({
+			key: `k-${index}`,
+			atMs: Date.UTC(2026, 11, 1) + index * 1000,
+			costUsd: 0.01,
+			inputTokens: 1,
+			outputTokens: 1,
+		}));
+		const pruned = mergePassState({ version: 1, attempts: [] }, many, 1, NOW);
+		expect(pruned.state.attempts).toHaveLength(5000);
+		expect(pruned.state.attempts[0]?.key).toBe("k-1");
+		expect(pruned.state.archivedUsd).toBe(0.01);
+		expect(pruned.trackedUsd).toBe(50.01);
+	});
+});
+
+describe("fetchRouterPlusUsage Pass reporting", () => {
+	test("zero-config Pass-only account emits recent Pass draw, omits $0 balance, and notes prepaid fallback", async () => {
+		const usagePayload = {
+			balance_usd: 0,
+			credited_usd: 0,
+			spent_usd: 0,
+			recent_attempts: [
+				passAttempt({
+					request_id: "req_1",
+					inference_cost_usd: 0.42,
+					input_tokens: 12_000,
+					output_tokens: 3_400,
+				}),
+				passAttempt({
+					request_id: "req_2",
+					at: "2026-12-21T00:00:00Z",
+					inference_cost_usd: 0.08,
+					input_tokens: 1_000,
+					output_tokens: 500,
+				}),
+			],
+		};
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { rate_limit: { requests: 300, interval: "1m" } } });
+			}
+			if (url.endsWith("/v1/usage")) return jsonResponse(usagePayload);
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+
+		expect(report?.limits).toEqual([
+			{
+				id: "routerplus:pass-recent",
+				label: "RouterPlus Pass (Last 2)",
+				scope: { provider: PROVIDER_ID, shared: true },
+				amount: { unit: "usd", used: 0.5 },
+				status: "ok",
+				notes: [
+					"$0.50 drawn across 2 Pass attempts (13.0K in / 3.9K out). Run /routerplus-pass to enable monthly allowance tracking, or view full allowance in RouterPlus Console.",
+				],
+			},
+		]);
+		expect(report?.notes).toEqual([
+			"Key rate limit: 300 req/1m",
+			"Prepaid balance: $0.00 (Pass-only; pay-as-you-go fallback requires prepaid credit)",
+		]);
+		expect(report?.metadata).toEqual({ subscriptionPlan: "RouterPlus Pass" });
+		expect(rawRecord(report)?.usage).toEqual(usagePayload);
+	});
+
+	test("hybrid accounts keep Pass and prepaid limits together", async () => {
+		const passRecent = [passAttempt({ request_id: "req_hybrid", inference_cost_usd: 3 })];
+		const creditsFetch = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) {
+				return jsonResponse({
+					balance_usd: 4.5,
+					credited_usd: 10,
+					spent_usd: 5.5,
+					recent_attempts: passRecent,
+				});
+			}
+			return jsonResponse({}, 404);
+		});
+		const creditsReport = await fetchRouterPlusUsage(usageParams(), { fetch: creditsFetch.fetchImpl }, NOW);
+		expect(creditsReport?.limits.map(limit => limit.id)).toEqual([
+			"routerplus:pass-recent",
+			"routerplus:credits",
+		]);
+		expect(creditsReport?.metadata).toEqual({ subscriptionPlan: "RouterPlus Pass" });
+
+		const balanceFetch = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) {
+				return jsonResponse({
+					balance_usd: 2.5,
+					credited_usd: 0,
+					spent_usd: 0,
+					recent_attempts: passRecent,
+				});
+			}
+			return jsonResponse({}, 404);
+		});
+		const balanceReport = await fetchRouterPlusUsage(usageParams(), { fetch: balanceFetch.fetchImpl }, NOW);
+		expect(balanceReport?.limits.map(limit => limit.id)).toEqual([
+			"routerplus:pass-recent",
+			"routerplus:balance",
+		]);
+		expect(balanceReport?.limits[1]?.amount).toEqual({ unit: "usd", remaining: 2.5 });
+		expect(balanceReport?.limits[1]?.notes).toEqual([
+			"Prepaid balance: $2.50 (DeepSeek Pass allowance is tracked in RouterPlus Console)",
+		]);
+
+		const negativeFetch = recordingFetch(url => {
+			if (url.endsWith("/v1/usage")) {
+				return jsonResponse({
+					balance_usd: -0.25,
+					credited_usd: 0,
+					spent_usd: 0,
+					recent_attempts: passRecent,
+				});
+			}
+			return jsonResponse({}, 404);
+		});
+		const negativeReport = await fetchRouterPlusUsage(usageParams(), { fetch: negativeFetch.fetchImpl }, NOW);
+		expect(negativeReport?.limits.map(limit => limit.id)).toEqual([
+			"routerplus:pass-recent",
+			"routerplus:balance",
+		]);
+		expect(negativeReport?.limits[1]?.status).toBe("warning");
+	});
+
+	test("workspace-scoped keys with null usage still surface recent Pass draws", async () => {
+		const { fetchImpl } = recordingFetch(url => {
+			if (url.endsWith("/v1/key")) {
+				return jsonResponse({ data: { limit: null, usage: 4.25, label: "ws-key" } });
+			}
+			if (url.endsWith("/v1/usage")) {
+				return jsonResponse({
+					balance_usd: null,
+					credited_usd: null,
+					spent_usd: null,
+					recent_attempts: [passAttempt({ request_id: "req_ws", inference_cost_usd: 1.25 })],
+				});
+			}
+			return jsonResponse({}, 404);
+		});
+
+		const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW);
+		expect(report?.limits.map(limit => limit.id)).toEqual(["routerplus:key-spend", "routerplus:pass-recent"]);
+		expect(report?.limits[1]?.amount).toEqual({ unit: "usd", used: 1.25 });
+		expect(report?.metadata).toEqual({ accountId: "ws-key", subscriptionPlan: "RouterPlus Pass" });
+	});
+
+	test("configured plans emit monthly estimate alongside recent draw with status thresholds", async () => {
+		const cases = [
+			{ plan: "pass" as const, used: 50, limit: 125, status: "ok" },
+			{ plan: "plus" as const, used: 208, limit: 260, status: "warning" },
+			{ plan: "max" as const, used: 1500, limit: 1500, status: "exhausted" },
+		];
+		for (const entry of cases) {
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) {
+					return jsonResponse({
+						balance_usd: 0,
+						credited_usd: 0,
+						spent_usd: 0,
+						recent_attempts: [
+							passAttempt({
+								request_id: `req_${entry.plan}`,
+								at: "2026-12-20T00:00:00Z",
+								inference_cost_usd: entry.used,
+							}),
+						],
+					});
+				}
+				return jsonResponse({}, 404);
+			});
+			const report = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: fetchImpl },
+				NOW,
+				{ statePath: null, env: { [PASS_PLAN_ENV]: entry.plan } },
+			);
+			const monthly = report?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			const recent = report?.limits.find(limit => limit.id === "routerplus:pass-recent");
+			expect(monthly?.label).toBe(`${ROUTERPLUS_PASS_PLANS[entry.plan].label} (est.)`);
+			expect(monthly?.scope).toEqual({ provider: PROVIDER_ID, shared: true, windowId: "monthly" });
+			expect(monthly?.window).toEqual({
+				id: "monthly",
+				label: "Monthly",
+				resetsAt: Date.UTC(2027, 0, 1),
+				durationMs: 31 * 86_400_000,
+			});
+			expect(monthly?.amount.used).toBe(entry.used);
+			expect(monthly?.amount.limit).toBe(entry.limit);
+			expect(monthly?.amount.remaining).toBe(Math.max(0, entry.limit - entry.used));
+			expect(monthly?.amount.usedFraction).toBeCloseTo(Math.min(1, entry.used / entry.limit), 10);
+			expect(monthly?.amount.remainingFraction).toBeCloseTo(
+				Math.max(0, 1 - entry.used / entry.limit),
+				10,
+			);
+			expect(monthly?.status).toBe(entry.status);
+			expect(monthly?.notes?.[0]).toContain(
+				`Local estimate: ${formatUsd(entry.used)} / ${formatUsd(entry.limit)}`,
+			);
+			expect(monthly?.notes?.[0]).toContain("Cycle 2026-12-01 → 2027-01-01 UTC");
+			expect(monthly?.notes?.[0]).toContain(CONSOLE_BILLING_URL);
+			expect(recent?.notes?.[0]).toContain(
+				"API exposes up to 20 recent attempts; full allowance in RouterPlus Console.",
+			);
+			expect(report?.notes).toEqual([
+				"Prepaid balance: $0.00 (Pass-only; pay-as-you-go fallback requires prepaid credit)",
+			]);
+			expect(report?.metadata).toEqual({ subscriptionPlan: ROUTERPLUS_PASS_PLANS[entry.plan].label });
+		}
+	});
+
+	test("deduplicates recent attempts across calls and persists only for Pass users", async () => {
+		const temp = tempStatePath();
+		try {
+			const options: RouterPlusUsageOptions = {
+				statePath: temp.path,
+				env: { [PASS_PLAN_ENV]: "pass" },
+			};
+			const attemptA = passAttempt({
+				request_id: "req_a",
+				at: "2026-12-20T00:00:00Z",
+				inference_cost_usd: 10,
+			});
+			const attemptB = passAttempt({
+				request_id: "req_b",
+				at: "2026-12-21T00:00:00Z",
+				inference_cost_usd: 5,
+			});
+			const makeFetch = (attempts: Record<string, unknown>[]) =>
+				recordingFetch(url => {
+					if (url.endsWith("/v1/usage")) {
+						return jsonResponse({
+							balance_usd: 0,
+							credited_usd: 0,
+							spent_usd: 0,
+							recent_attempts: attempts,
+						});
+					}
+					return jsonResponse({}, 404);
+				}).fetchImpl;
+
+			const first = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: makeFetch([attemptA]) },
+				NOW,
+				options,
+			);
+			expect(first?.limits.find(limit => limit.id === "routerplus:pass-monthly")?.amount.used).toBe(10);
+			expect(readPassState(temp.path).attempts).toHaveLength(1);
+
+			const second = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: makeFetch([attemptA]) },
+				NOW,
+				options,
+			);
+			expect(second?.limits.find(limit => limit.id === "routerplus:pass-monthly")?.amount.used).toBe(10);
+			expect(readPassState(temp.path).attempts).toHaveLength(1);
+
+			const third = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: makeFetch([attemptA, attemptB]) },
+				NOW,
+				options,
+			);
+			const monthly = third?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			expect(monthly?.amount.used).toBe(15);
+			expect(monthly?.notes?.[0]).toContain("2 observed attempts");
+			expect(readPassState(temp.path).attempts).toHaveLength(2);
+
+			const nonPassPath = join(temp.dir, "non-pass.json");
+			const nonPassFetch = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) {
+					return jsonResponse({ balance_usd: 5, credited_usd: 10, spent_usd: 5, recent_attempts: [] });
+				}
+				return jsonResponse({}, 404);
+			});
+			await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: nonPassFetch.fetchImpl },
+				NOW,
+				{ statePath: nonPassPath, env: {} },
+			);
+			expect(existsSync(nonPassPath)).toBe(false);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("excludes pre-period attempts from the monthly ledger and resets on rollover", async () => {
+		const temp = tempStatePath();
+		try {
+			const options: RouterPlusUsageOptions = {
+				statePath: temp.path,
+				env: { [PASS_PLAN_ENV]: "pass", [PASS_RENEWAL_DAY_ENV]: "15" },
+			};
+			const makeFetch = (attempts: Record<string, unknown>[]) =>
+				recordingFetch(url => {
+					if (url.endsWith("/v1/usage")) {
+						return jsonResponse({
+							balance_usd: 0,
+							credited_usd: 0,
+							spent_usd: 0,
+							recent_attempts: attempts,
+						});
+					}
+					return jsonResponse({}, 404);
+				}).fetchImpl;
+
+			const beforePeriod = passAttempt({
+				request_id: "req_before",
+				at: "2026-12-10T00:00:00Z",
+				inference_cost_usd: 20,
+			});
+			const inPeriod = passAttempt({
+				request_id: "req_in",
+				at: "2026-12-20T00:00:00Z",
+				inference_cost_usd: 5,
+			});
+			const decReport = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: makeFetch([beforePeriod, inPeriod]) },
+				Date.UTC(2026, 11, 27, 12),
+				options,
+			);
+			const decMonthly = decReport?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			expect(decMonthly?.amount.used).toBe(5);
+			expect(decMonthly?.notes?.[0]).toContain("1 observed attempts");
+			expect(decMonthly?.window?.resetsAt).toBe(Date.UTC(2027, 0, 15));
+			expect(decReport?.limits.find(limit => limit.id === "routerplus:pass-recent")?.amount.used).toBe(25);
+
+			const janAttempt = passAttempt({
+				request_id: "req_jan",
+				at: "2027-01-18T00:00:00Z",
+				inference_cost_usd: 7,
+			});
+			const janReport = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: makeFetch([janAttempt]) },
+				Date.UTC(2027, 0, 20, 12),
+				options,
+			);
+			const janMonthly = janReport?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			expect(janMonthly?.amount.used).toBe(7);
+			expect(janMonthly?.window?.resetsAt).toBe(Date.UTC(2027, 1, 15));
+			const janState = readPassState(temp.path);
+			expect(janState.periodStart).toBe("2027-01-15");
+			expect(janState.attempts.map(entry => entry.key)).toEqual([
+				"req_jan|2027-01-18T00:00:00Z|dep_default|7",
+			]);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("sync baseline adds only post-baseline attempts without double-counting", async () => {
+		const temp = tempStatePath();
+		try {
+			const env = { [PASS_PLAN_ENV]: "pass", [PASS_RENEWAL_DAY_ENV]: "1" };
+			const options: RouterPlusUsageOptions = { statePath: temp.path, env };
+			writePassState(temp.path, {
+				version: 1,
+				plan: "pass",
+				renewalDay: 1,
+				periodStart: "2026-12-01",
+				archivedUsd: 5,
+				attempts: [
+					{
+						key: "old-sync",
+						atMs: NOW - 1000,
+						costUsd: 1,
+						inputTokens: 1,
+						outputTokens: 1,
+					},
+				],
+			});
+			const syncResult = runPassConfigCommand("sync 40", NOW, options);
+			expect(syncResult.ok).toBe(true);
+			expect(syncResult.state?.baselineUsd).toBe(40);
+			expect(syncResult.state?.baselineAtMs).toBe(NOW);
+			expect(syncResult.state?.periodStart).toBe("2026-12-01");
+			expect(syncResult.state?.archivedUsd).toBeUndefined();
+			expect(syncResult.state?.attempts).toEqual([]);
+
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) {
+					return jsonResponse({
+						balance_usd: 0,
+						credited_usd: 0,
+						spent_usd: 0,
+						recent_attempts: [
+							passAttempt({
+								request_id: "req_pre_sync",
+								at: "2026-12-20T00:00:00Z",
+								inference_cost_usd: 10,
+							}),
+							passAttempt({
+								request_id: "req_post_sync_1",
+								at: "2026-12-27T12:00:01Z",
+								inference_cost_usd: 2,
+							}),
+							passAttempt({
+								request_id: "req_post_sync_2",
+								at: "2026-12-27T12:00:02Z",
+								inference_cost_usd: 3,
+							}),
+						],
+					});
+				}
+				return jsonResponse({}, 404);
+			});
+			const report = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: fetchImpl },
+				NOW + 1000,
+				options,
+			);
+			const monthly = report?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			expect(monthly?.amount.used).toBe(45);
+			expect(monthly?.amount.remaining).toBe(80);
+			expect(monthly?.notes?.[0]).toContain("2 observed attempts; synced $40.00 baseline");
+			expect(readPassState(temp.path).attempts.map(entry => entry.key)).toEqual([
+				"req_post_sync_1|2026-12-27T12:00:01Z|dep_default|2",
+				"req_post_sync_2|2026-12-27T12:00:02Z|dep_default|3",
+			]);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("uses a saved state-file plan without env overrides", async () => {
+		const temp = tempStatePath();
+		try {
+			const options: RouterPlusUsageOptions = { statePath: temp.path, env: {} };
+			const planResult = runPassConfigCommand("plan plus 15", NOW, options);
+			expect(planResult.ok).toBe(true);
+
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) {
+					return jsonResponse({
+						balance_usd: 0,
+						credited_usd: 0,
+						spent_usd: 0,
+						recent_attempts: [
+							passAttempt({
+								request_id: "req_saved_plan",
+								at: "2026-12-20T00:00:00Z",
+								inference_cost_usd: 10,
+							}),
+						],
+					});
+				}
+				return jsonResponse({}, 404);
+			});
+			const report = await fetchRouterPlusUsage(usageParams(), { fetch: fetchImpl }, NOW, options);
+			const monthly = report?.limits.find(limit => limit.id === "routerplus:pass-monthly");
+			expect(monthly?.label).toBe("RouterPlus Pass Plus (est.)");
+			expect(monthly?.amount).toEqual({
+				unit: "usd",
+				used: 10,
+				limit: 260,
+				remaining: 250,
+				usedFraction: 10 / 260,
+				remainingFraction: 1 - 10 / 260,
+			});
+			expect(monthly?.window?.resetsAt).toBe(Date.UTC(2027, 0, 15));
+			expect(report?.metadata).toEqual({ subscriptionPlan: "RouterPlus Pass Plus" });
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("degrades on corrupt or unwritable state files without throwing", async () => {
+		const temp = tempStatePath();
+		try {
+			writeFileSync(temp.path, "{corrupt", "utf8");
+			const { fetchImpl } = recordingFetch(url => {
+				if (url.endsWith("/v1/usage")) {
+					return jsonResponse({
+						balance_usd: 0,
+						credited_usd: 0,
+						spent_usd: 0,
+						recent_attempts: [passAttempt({ request_id: "req_corrupt", inference_cost_usd: 4 })],
+					});
+				}
+				return jsonResponse({}, 404);
+			});
+			const report = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: fetchImpl },
+				NOW,
+				{ statePath: temp.path, env: { [PASS_PLAN_ENV]: "pass" } },
+			);
+			expect(report?.limits.find(limit => limit.id === "routerplus:pass-monthly")?.amount.used).toBe(4);
+			expect(readPassState(temp.path).attempts).toHaveLength(1);
+
+			const blocker = join(temp.dir, "blocker");
+			writeFileSync(blocker, "file", "utf8");
+			const unwritableReport = await fetchRouterPlusUsage(
+				usageParams(),
+				{ fetch: fetchImpl },
+				NOW,
+				{ statePath: join(blocker, "state.json"), env: { [PASS_PLAN_ENV]: "pass" } },
+			);
+			expect(
+				unwritableReport?.limits.find(limit => limit.id === "routerplus:pass-monthly")?.amount.used,
+			).toBe(4);
+		} finally {
+			temp.cleanup();
+		}
+	});
+});
+
+describe("runPassConfigCommand", () => {
+	test("applies plan, renewal, sync, status, and clear subcommands", () => {
+		const temp = tempStatePath();
+		try {
+			const options: RouterPlusUsageOptions = { statePath: temp.path, env: {} };
+
+			const planResult = runPassConfigCommand("plan pass 15", NOW, options);
+			expect(planResult.ok).toBe(true);
+			expect(planResult.state).toMatchObject({
+				version: 1,
+				plan: "pass",
+				renewalDay: 15,
+				periodStart: "2026-12-15",
+				attempts: [],
+			});
+			expect(planResult.message).toContain("RouterPlus Pass");
+			expect(planResult.message).toContain("$125.00");
+			expect(planResult.message).toContain("renewal day 15 UTC");
+
+			const plusResult = runPassConfigCommand("plan plus", NOW, options);
+			expect(plusResult.ok).toBe(true);
+			expect(plusResult.state?.plan).toBe("plus");
+			expect(plusResult.state?.renewalDay).toBe(15);
+			expect(plusResult.message).toContain("RouterPlus Pass Plus");
+			expect(plusResult.message).toContain("$260.00");
+
+			const maxResult = runPassConfigCommand("plan max 31", NOW, options);
+			expect(maxResult.ok).toBe(true);
+			expect(maxResult.state?.plan).toBe("max");
+			expect(maxResult.state?.renewalDay).toBe(31);
+			expect(maxResult.message).toContain("$1500.00");
+
+			const renewalResult = runPassConfigCommand("renewal 10", NOW, options);
+			expect(renewalResult.ok).toBe(true);
+			expect(renewalResult.state?.renewalDay).toBe(10);
+			expect(renewalResult.state?.periodStart).toBe("2026-12-10");
+			expect(renewalResult.message).toContain("Renewal day set to 10 (UTC)");
+
+			const syncResult = runPassConfigCommand("sync 12.5", NOW, options);
+			expect(syncResult.ok).toBe(true);
+			expect(syncResult.state?.baselineUsd).toBe(12.5);
+			expect(syncResult.state?.baselineAtMs).toBe(NOW);
+			expect(syncResult.message).toContain("Console baseline set to $12.50");
+
+			const statusResult = runPassConfigCommand("status", NOW, options);
+			expect(statusResult.ok).toBe(true);
+			expect(statusResult.message).toContain("Plan: RouterPlus Pass Max ($1500.00 monthly allowance)");
+			expect(statusResult.message).toContain("Renewal day: 10 (UTC)");
+			expect(statusResult.message).toContain("Cycle: 2026-12-10 → 2027-01-10 UTC");
+			expect(statusResult.message).toContain("Tracked: $12.50 / $1500.00");
+			expect(statusResult.message).toContain("Console baseline: $12.50");
+			expect(statusResult.message).toContain(`State file: ${temp.path}`);
+			expect(statusResult.message).toContain(CONSOLE_BILLING_URL);
+
+			const showResult = runPassConfigCommand("show", NOW, options);
+			expect(showResult.ok).toBe(true);
+			expect(showResult.message).toBe(statusResult.message);
+
+			const clearResult = runPassConfigCommand("clear", NOW, options);
+			expect(clearResult.ok).toBe(true);
+			expect(clearResult.state).toEqual({ version: 1, attempts: [] });
+			expect(readPassState(temp.path)).toEqual({ version: 1, attempts: [] });
+			expect(clearResult.message).toContain("cleared");
+
+			const resetResult = runPassConfigCommand("reset", NOW, options);
+			expect(resetResult.ok).toBe(true);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("preserves same-period attempts and clears them when renewal changes the period", () => {
+		const temp = tempStatePath();
+		try {
+			const options: RouterPlusUsageOptions = { statePath: temp.path, env: {} };
+			runPassConfigCommand("plan pass 15", NOW, options);
+			const stateWithAttempt = readPassState(temp.path);
+			stateWithAttempt.attempts.push({
+				key: "kept",
+				atMs: Date.UTC(2026, 11, 20),
+				costUsd: 3,
+				inputTokens: 10,
+				outputTokens: 5,
+			});
+			writePassState(temp.path, stateWithAttempt);
+
+			const samePeriod = runPassConfigCommand("plan plus", NOW, options);
+			expect(samePeriod.ok).toBe(true);
+			expect(samePeriod.state?.attempts.map(entry => entry.key)).toEqual(["kept"]);
+
+			const changedPeriod = runPassConfigCommand("renewal 20", NOW, options);
+			expect(changedPeriod.ok).toBe(true);
+			expect(changedPeriod.state?.periodStart).toBe("2026-12-20");
+			expect(changedPeriod.state?.attempts).toEqual([]);
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("reports env overrides and rejects invalid subcommands without mutating state", () => {
+		const temp = tempStatePath();
+		try {
+			const env = { [PASS_PLAN_ENV]: "plus", [PASS_RENEWAL_DAY_ENV]: "20" };
+			const options: RouterPlusUsageOptions = { statePath: temp.path, env };
+			const status = runPassConfigCommand("status", NOW, options);
+			expect(status.ok).toBe(true);
+			expect(status.message).toContain("Plan: RouterPlus Pass Plus ($260.00 monthly allowance)");
+			expect(status.message).toContain(
+				"Env overrides: ROUTERPLUS_PASS_PLAN=plus, ROUTERPLUS_PASS_RENEWAL_DAY=20",
+			);
+			expect(status.message).toContain("Renewal day: 20 (UTC)");
+
+			const planWithOverride = runPassConfigCommand("plan pass", NOW, options);
+			expect(planWithOverride.ok).toBe(true);
+			expect(planWithOverride.message).toContain(
+				"Note: ROUTERPLUS_PASS_PLAN=plus currently overrides the saved plan.",
+			);
+
+			const before = readFileSync(temp.path, "utf8");
+			for (const invalid of [
+				"",
+				"bogus",
+				"plan",
+				"plan pro",
+				"plan pass 0",
+				"plan pass 32",
+				"renewal 0",
+				"renewal abc",
+				"sync -1",
+				"sync abc",
+				"clear extra",
+				"status extra",
+			]) {
+				const result = runPassConfigCommand(invalid, NOW, options);
+				expect(result.ok).toBe(false);
+				expect(result.message).toContain("Usage: /routerplus-pass");
+			}
+			expect(readFileSync(temp.path, "utf8")).toBe(before);
+		} finally {
+			temp.cleanup();
+		}
+	});
+});
+
+describe("routerplus-pass command handler", () => {
+	function commandContext(options: { select?: string; inputs?: (string | undefined)[] }) {
+		const notifications: { message: string; level?: string }[] = [];
+		const selectCalls: { title: string; options: string[] }[] = [];
+		const inputCalls: { title: string; placeholder?: string }[] = [];
+		let inputIndex = 0;
+		const ctx = {
+			ui: {
+				async select(title: string, choices: string[]) {
+					selectCalls.push({ title, options: choices });
+					return options.select;
+				},
+				async input(title: string, placeholder?: string) {
+					inputCalls.push({ title, placeholder });
+					const value = options.inputs?.[inputIndex];
+					inputIndex += 1;
+					return value;
+				},
+				notify(message: string, level?: string) {
+					notifications.push({ message, level });
+				},
+			},
+		};
+		return { ctx, notifications, selectCalls, inputCalls };
+	}
+
+	async function withPassEnv<T>(
+		env: Record<string, string | undefined>,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		const keys = [PASS_PLAN_ENV, PASS_RENEWAL_DAY_ENV, PASS_STATE_PATH_ENV];
+		const saved: Record<string, string | undefined> = {};
+		for (const key of keys) {
+			saved[key] = process.env[key];
+			const value = env[key];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		try {
+			return await fn();
+		} finally {
+			for (const key of keys) {
+				const value = saved[key];
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	}
+
+	test("handles direct args and surfaces errors", async () => {
+		const temp = tempStatePath();
+		try {
+			const { commands } = loadExtension();
+			const command = commands.get("routerplus-pass");
+			expect(command).toBeDefined();
+
+			await withPassEnv({ [PASS_STATE_PATH_ENV]: temp.path }, async () => {
+				const planCtx = commandContext({});
+				await command!.handler("plan pass 15", planCtx.ctx);
+				expect(planCtx.notifications[0]?.level).toBe("info");
+				expect(planCtx.notifications[0]?.message).toContain("Pass plan set to RouterPlus Pass");
+				expect(planCtx.notifications[1]).toEqual({
+					message:
+						"Press r in /usage (or run omp usage invalidate --provider routerplus) to refresh immediately.",
+					level: "info",
+				});
+				expect(readPassState(temp.path)).toMatchObject({ plan: "pass", renewalDay: 15 });
+
+				const statusCtx = commandContext({});
+				await command!.handler("status", statusCtx.ctx);
+				expect(statusCtx.notifications).toHaveLength(1);
+				expect(statusCtx.notifications[0]?.message).toContain("Plan: RouterPlus Pass");
+				expect(statusCtx.notifications[0]?.level).toBe("info");
+
+				const errorCtx = commandContext({});
+				await command!.handler("bogus", errorCtx.ctx);
+				expect(errorCtx.notifications).toHaveLength(1);
+				expect(errorCtx.notifications[0]?.level).toBe("error");
+				expect(errorCtx.notifications[0]?.message).toContain("Usage: /routerplus-pass");
+			});
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("runs interactive plan selection with renewal day and baseline sync", async () => {
+		const temp = tempStatePath();
+		try {
+			const { commands } = loadExtension();
+			const command = commands.get("routerplus-pass")!;
+			await withPassEnv({ [PASS_STATE_PATH_ENV]: temp.path }, async () => {
+				const flow = commandContext({
+					select: "RouterPlus Pass Plus ($10/mo · $260 allowance)",
+					inputs: ["15", "40"],
+				});
+				await command.handler("", flow.ctx);
+				expect(flow.selectCalls[0]?.title).toBe("RouterPlus Pass Usage Tracking");
+				expect(flow.selectCalls[0]?.options).toEqual([
+					"RouterPlus Pass ($5/mo · $125 allowance)",
+					"RouterPlus Pass Plus ($10/mo · $260 allowance)",
+					"RouterPlus Pass Max ($50/mo · $1,500 allowance)",
+					"Sync Console usage baseline ($ used)",
+					"Show current Pass tracking status",
+					"Clear Pass plan configuration",
+				]);
+				expect(flow.inputCalls).toEqual([
+					{ title: "Monthly renewal day of month (1-31, UTC)", placeholder: "1" },
+					{ title: "Optional Console usage so far in USD (leave blank to skip)", placeholder: "0.00" },
+				]);
+				const state = readPassState(temp.path);
+				expect(state.plan).toBe("plus");
+				expect(state.renewalDay).toBe(15);
+				expect(state.baselineUsd).toBe(40);
+				expect(typeof state.baselineAtMs).toBe("number");
+				expect(flow.notifications).toHaveLength(1);
+				expect(flow.notifications[0]?.level).toBe("info");
+				expect(flow.notifications[0]?.message).toContain("Pass plan set to RouterPlus Pass Plus");
+				expect(flow.notifications[0]?.message).toContain("Console baseline set to $40.00");
+				expect(flow.notifications[0]?.message).toContain("Press r in /usage");
+			});
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("handles blank renewal/baseline, invalid renewal, and cancel paths", async () => {
+		const temp = tempStatePath();
+		try {
+			const { commands } = loadExtension();
+			const command = commands.get("routerplus-pass")!;
+			await withPassEnv({ [PASS_STATE_PATH_ENV]: temp.path }, async () => {
+				const blank = commandContext({
+					select: "RouterPlus Pass ($5/mo · $125 allowance)",
+					inputs: ["", ""],
+				});
+				await command.handler("", blank.ctx);
+				const state = readPassState(temp.path);
+				expect(state.plan).toBe("pass");
+				expect(state.renewalDay).toBeUndefined();
+				expect(state.baselineUsd).toBeUndefined();
+				expect(blank.notifications[0]?.message).toContain("Pass plan set to RouterPlus Pass");
+
+				const invalid = commandContext({
+					select: "RouterPlus Pass Max ($50/mo · $1,500 allowance)",
+					inputs: ["99"],
+				});
+				await command.handler("", invalid.ctx);
+				expect(invalid.notifications).toEqual([
+					{ message: "Invalid renewal day: enter an integer from 1 to 31.", level: "error" },
+				]);
+				expect(readPassState(temp.path).plan).toBe("pass");
+
+				const cancelSelect = commandContext({ select: undefined });
+				await command.handler("", cancelSelect.ctx);
+				expect(cancelSelect.notifications).toEqual([]);
+
+				const cancelInput = commandContext({
+					select: "RouterPlus Pass ($5/mo · $125 allowance)",
+					inputs: [undefined],
+				});
+				await command.handler("", cancelInput.ctx);
+				expect(cancelInput.notifications).toEqual([]);
+			});
+		} finally {
+			temp.cleanup();
+		}
+	});
+
+	test("handles sync, status, and clear interactive selections", async () => {
+		const temp = tempStatePath();
+		try {
+			const { commands } = loadExtension();
+			const command = commands.get("routerplus-pass")!;
+			await withPassEnv({ [PASS_STATE_PATH_ENV]: temp.path }, async () => {
+				const sync = commandContext({
+					select: "Sync Console usage baseline ($ used)",
+					inputs: ["25.5"],
+				});
+				await command.handler("", sync.ctx);
+				expect(readPassState(temp.path).baselineUsd).toBe(25.5);
+				expect(sync.notifications[0]?.message).toContain("Console baseline set to $25.50");
+				expect(sync.notifications[0]?.message).toContain("Press r in /usage");
+
+				const status = commandContext({ select: "Show current Pass tracking status" });
+				await command.handler("", status.ctx);
+				expect(status.notifications).toHaveLength(1);
+				expect(status.notifications[0]?.message).toContain("Console baseline: $25.50");
+
+				const clear = commandContext({ select: "Clear Pass plan configuration" });
+				await command.handler("", clear.ctx);
+				expect(readPassState(temp.path)).toEqual({ version: 1, attempts: [] });
+				expect(clear.notifications[0]?.message).toContain("cleared");
+				expect(clear.notifications[0]?.message).toContain("Press r in /usage");
+			});
+		} finally {
+			temp.cleanup();
+		}
 	});
 });

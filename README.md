@@ -4,7 +4,7 @@ RouterPlus DeepSeek Pass provider for omp, with an API-key entry in `/login` and
 
 - **`/login` → RouterPlus**: opens [Console → API keys](https://app.routerplus.com/console/keys) in the browser; paste a `tm_vk_...` key there back into the prompt. The plugin validates it against `GET /v1/models`, then stores it in omp's credential store.
 - **Provider `routerplus`**: OpenAI Chat Completions at `https://api.routerplus.com/v1`, exposing only DeepSeek Pass (`routerplus/deepseek/deepseek-v4.1-flash-1214`). Context, output, pricing, and modalities come from `/v1/models` and the public `/api/models.json` catalog. `TM_API_KEY` is used as a fallback until `/login` stores a key; the login credential wins over it.
-- **Usage**: `omp usage` reads `GET /v1/key` (key spend limit, reset window, rate limit) and `GET /v1/usage` (prepaid credits or balance) to surface RouterPlus balance and spend.
+- **Usage**: `omp usage` reads `GET /v1/key` (key spend limit, reset window, rate limit) and `GET /v1/usage` (prepaid credits or balance, plus recent Pass attempts) to surface RouterPlus balance, spend, and RouterPlus Pass allowance usage.
 - **Offline fallback**: the DeepSeek Pass model is registered at startup, so `/model` works before the first discovery or without network.
 
 ## Install
@@ -45,7 +45,36 @@ Only DeepSeek Pass is registered, so pay-as-you-go models do not appear in `/mod
 omp usage
 ```
 
-Shows the key spend limit when the key has one, prepaid RouterPlus credits or balance, and the key rate limit. DeepSeek Pass allowance is tracked separately in RouterPlus Console.
+Shows the key spend limit when the key has one, prepaid RouterPlus credits or balance, and the key rate limit.
+
+### RouterPlus Pass usage
+
+`GET /v1/usage` returns up to the 20 most recent settled attempts, including each Pass request's allowance draw (`recent_attempts[].inference_cost_usd`). `omp usage` reports that recent draw automatically as **RouterPlus Pass (Last N)** — no configuration needed. On Pass-only accounts (`balance_usd: 0`, no prepaid credit activity), the misleading `$0.00 left` **RouterPlus Balance** row is omitted and the prepaid `$0.00` status moves into provider notes.
+
+For a monthly allowance progress bar and reset countdown, configure your Pass tier (`pass` $125, `plus` $260, `max` $1,500) and UTC renewal day:
+
+```text
+/routerplus-pass
+```
+
+Or via environment variables:
+
+```bash
+export ROUTERPLUS_PASS_PLAN=pass        # pass | plus | max
+export ROUTERPLUS_PASS_RENEWAL_DAY=1    # 1-31, UTC
+```
+
+`/routerplus-pass` also supports direct subcommands:
+
+```text
+/routerplus-pass status
+/routerplus-pass plan <pass|plus|max> [renewalDay]
+/routerplus-pass renewal <1-31>
+/routerplus-pass sync <usd>
+/routerplus-pass clear
+```
+
+The monthly estimate is backed by a deduplicated local ledger (`~/.omp/agent/routerplus-pass.json`, override with `ROUTERPLUS_PASS_STATE_PATH`). RouterPlus's gateway API exposes no endpoint for the Pass plan tier, total monthly allowance balance, or renewal date — those live behind browser sign-in at [Console → Billing](https://app.routerplus.com/console/billing). Because `GET /v1/usage` only returns the 20 most recent attempts, the local ledger can undercount if you make more than 20 Pass requests between refreshes; use `/routerplus-pass sync <usd>` with the Console's authoritative monthly total to set a baseline for the current cycle. Future Pass attempts are added on top without double-counting.
 
 ## Existing `models.yml` provider
 

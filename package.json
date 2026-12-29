@@ -1,6 +1,6 @@
 {
 	"name": "omp-routerplus",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "RouterPlus DeepSeek Pass provider, /login entry, and usage reporting for omp",
 	"type": "module",
 	"main": "./index.ts",

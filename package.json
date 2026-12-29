@@ -5,13 +5,26 @@
 	"type": "module",
 	"main": "./index.ts",
 	"license": "MIT",
+	"author": "adinata-id <adinata4646@gmail.com>",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/adinata-id/omp-routerplus.git"
+	},
+	"homepage": "https://github.com/adinata-id/omp-routerplus#readme",
+	"bugs": {
+		"url": "https://github.com/adinata-id/omp-routerplus/issues"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
 	"scripts": {
-		"test": "bun test"
+		"test": "bun test",
+		"prepublishOnly": "bun test"
 	},
 	"omp": {
 		"extensions": ["./index.ts"]
 	},
-	"files": ["index.ts", "routerplus.ts", "README.md", "CHANGELOG.md"],
+	"files": ["index.ts", "routerplus.ts", "README.md", "CHANGELOG.md", "LICENSE"],
 	"keywords": [
 		"omp",
 		"omp-plugin",

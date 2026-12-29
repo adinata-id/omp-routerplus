@@ -178,6 +178,7 @@ export interface RouterPlusPassState {
 	baselineUsd?: number;
 	baselineAtMs?: number;
 	archivedUsd?: number;
+	allowanceUsd?: number;
 	attempts: RouterPlusPassAttemptEntry[];
 }
 
@@ -568,6 +569,8 @@ export function readPassState(statePath: string | null): RouterPlusPassState {
 	if (baselineAtMs !== undefined) state.baselineAtMs = baselineAtMs;
 	const archivedUsd = amount(raw.archivedUsd);
 	if (archivedUsd !== undefined) state.archivedUsd = archivedUsd;
+	const allowanceUsd = positive(raw.allowanceUsd);
+	if (allowanceUsd !== undefined) state.allowanceUsd = allowanceUsd;
 
 	const seen = new Set<string>();
 	for (const rawEntry of raw.attempts) {
@@ -627,7 +630,8 @@ export function mergePassState(
 			state.attempts.length > 0 ||
 			state.baselineUsd !== undefined ||
 			state.baselineAtMs !== undefined ||
-			state.archivedUsd !== undefined;
+			state.archivedUsd !== undefined ||
+			state.allowanceUsd !== undefined;
 		next = {
 			version: 1,
 			...(state.plan !== undefined ? { plan: state.plan } : {}),
@@ -796,6 +800,7 @@ export async function fetchRouterPlusUsage(
 	const keyData = record(keyPayload?.data);
 	const keyLabel = text(keyData?.label);
 	let uncappedKeyUsage: number | undefined;
+	let keySpendLimit: RouterPlusUsageLimit | undefined;
 	if (keyData) {
 		const limit = positive(keyData.limit);
 		if (limit !== undefined) {
@@ -807,7 +812,7 @@ export async function fetchRouterPlusUsage(
 			const windowId = windowIdOf(keyData.limit_reset);
 			const resetsAt = nextUtcResetMs(limitReset, now);
 			const durationMs = windowId ? WINDOW_DURATIONS_MS[windowId] : undefined;
-			limits.push({
+			keySpendLimit = {
 				id: "routerplus:key-spend",
 				label: keyLabel ? `Key Spend (${keyLabel})` : "Key Spend",
 				scope: { provider: PROVIDER_ID, ...(windowId ? { windowId } : {}) },
@@ -830,7 +835,7 @@ export async function fetchRouterPlusUsage(
 					remainingFraction,
 				},
 				status: remaining <= 0 ? "exhausted" : usedFraction >= 0.8 ? "warning" : "ok",
-			});
+			};
 		} else {
 			uncappedKeyUsage = amount(keyData.usage_in_period) ?? amount(keyData.usage);
 		}
@@ -849,7 +854,7 @@ export async function fetchRouterPlusUsage(
 	}
 
 	if (plan && merged) {
-		const limit = plan.monthlyAllowanceUsd;
+		const limit = merged.state.allowanceUsd ?? plan.monthlyAllowanceUsd;
 		const trackedUsd = merged.trackedUsd;
 		const remainingUsd = Math.max(0, roundUsd(limit - trackedUsd));
 		const usedFraction = clamp01(trackedUsd / limit);
@@ -858,6 +863,8 @@ export async function fetchRouterPlusUsage(
 			merged.state.baselineUsd !== undefined
 				? `; synced ${formatUsd(merged.state.baselineUsd)} baseline`
 				: "";
+		const carriedUsd = limit > plan.monthlyAllowanceUsd ? limit - plan.monthlyAllowanceUsd : undefined;
+		const carriedNote = carriedUsd !== undefined ? `; includes ${formatUsd(carriedUsd)} carried over` : "";
 		const resetDate = new Date(merged.period.resetsAt).toISOString().slice(0, 10);
 		limits.push({
 			id: "routerplus:pass-monthly",
@@ -879,7 +886,7 @@ export async function fetchRouterPlusUsage(
 			},
 			status: remainingUsd <= 0 ? "exhausted" : usedFraction >= 0.8 ? "warning" : "ok",
 			notes: [
-				`Local estimate: ${formatUsd(trackedUsd)} / ${formatUsd(limit)} (${formatUsd(remainingUsd)} left; ${merged.trackedAttempts} observed attempts${baselineNote}). Cycle ${merged.period.periodStart} → ${resetDate} UTC. Authoritative allowance: ${CONSOLE_BILLING_URL}`,
+				`Local estimate: ${formatUsd(trackedUsd)} / ${formatUsd(limit)} (${formatUsd(remainingUsd)} left; ${merged.trackedAttempts} observed attempts${baselineNote}${carriedNote}). Cycle ${merged.period.periodStart} → ${resetDate} UTC. Authoritative allowance: ${CONSOLE_BILLING_URL}`,
 			],
 		});
 	}
@@ -900,6 +907,11 @@ export async function fetchRouterPlusUsage(
 		});
 	}
 
+	if (keySpendLimit !== undefined) {
+		limits.push(keySpendLimit);
+	}
+
+	let prepaidLimit: RouterPlusUsageLimit | undefined;
 	if (usagePayload) {
 		const credited = positive(usagePayload.credited_usd);
 		const hasCreditActivity =
@@ -911,7 +923,7 @@ export async function fetchRouterPlusUsage(
 			const remaining = Math.max(0, amount(usagePayload.balance_usd) ?? credited - used);
 			const usedFraction = clamp01(used / credited);
 			const remainingFraction = clamp01(1 - usedFraction);
-			limits.push({
+			prepaidLimit = {
 				id: "routerplus:credits",
 				label: "RouterPlus Credits",
 				scope: { provider: PROVIDER_ID, shared: true },
@@ -925,7 +937,7 @@ export async function fetchRouterPlusUsage(
 				},
 				// Prepaid credits can be $0 on a Pass-only org that is still usable.
 				status: remaining <= 0 || usedFraction >= 0.8 ? "warning" : "ok",
-			});
+			};
 			notes.push(
 				`Prepaid credits: $${remaining.toFixed(2)} remaining, $${used.toFixed(2)} spent of $${credited.toFixed(2)}. DeepSeek Pass allowance is tracked separately in RouterPlus Console.`,
 			);
@@ -935,7 +947,7 @@ export async function fetchRouterPlusUsage(
 				const spent = amount(usagePayload.spent_usd);
 				if (hasCreditActivity || !hasPassUsage) {
 					const formattedBalance = formatUsd(balance);
-					limits.push({
+					prepaidLimit = {
 						id: "routerplus:balance",
 						label: "RouterPlus Balance",
 						scope: { provider: PROVIDER_ID, shared: true },
@@ -951,7 +963,7 @@ export async function fetchRouterPlusUsage(
 									? `Prepaid balance: ${formattedBalance} (DeepSeek Pass allowance is tracked in RouterPlus Console; run /routerplus-pass to configure Pass tracking)`
 									: `Prepaid balance: ${formattedBalance} (DeepSeek Pass allowance is tracked in RouterPlus Console)`,
 						],
-					});
+					};
 				} else {
 					notes.push("Prepaid balance: $0.00 (Pass-only; pay-as-you-go fallback requires prepaid credit)");
 				}
@@ -959,14 +971,21 @@ export async function fetchRouterPlusUsage(
 		}
 	}
 
-	if (uncappedKeyUsage !== undefined && (uncappedKeyUsage > 0 || limits.length === 0)) {
-		limits.unshift({
+	if (
+		uncappedKeyUsage !== undefined &&
+		(uncappedKeyUsage > 0 || (limits.length === 0 && prepaidLimit === undefined))
+	) {
+		limits.push({
 			id: "routerplus:key-spend",
 			label: keyLabel ? `Key Spend (${keyLabel})` : "Key Spend",
 			scope: { provider: PROVIDER_ID },
 			amount: { unit: "usd", used: uncappedKeyUsage },
 			status: "ok",
 		});
+	}
+
+	if (prepaidLimit !== undefined) {
+		limits.push(prepaidLimit);
 	}
 
 	if (limits.length === 0) return null;
@@ -985,12 +1004,13 @@ export async function fetchRouterPlusUsage(
 }
 
 const PASS_COMMAND_USAGE = [
-	"Usage: /routerplus-pass [status|plan <pass|plus|max> [renewalDay]|renewal <1-31>|sync <usd>|clear]",
+	"Usage: /routerplus-pass [status|plan <pass|plus|max> [renewalDay]|renewal <1-31>|sync <usd>|allowance <usd|clear>|clear]",
 	"  status                 Show effective Pass plan, cycle, and tracked usage",
 	"  plan <tier> [day]      Set Pass tier (pass, plus, max) and optional UTC renewal day (1-31)",
 	"  renewal <1-31>         Set UTC renewal day of month",
 	"  sync <usd>             Set Console usage baseline for the current cycle (USD)",
-	"  clear                  Remove Pass plan, baseline, and local ledger",
+	"  allowance <usd|clear>  Set or clear the current cycle allowance override (USD)",
+	"  clear                  Remove Pass plan, baseline, allowance, and local ledger",
 ].join("\n");
 
 export interface RouterPlusPassCommandResult {
@@ -1024,11 +1044,12 @@ export function runPassConfigCommand(
 		const planId = envPlanId ?? storedState.plan;
 		const plan = planId ? ROUTERPLUS_PASS_PLANS[planId] : undefined;
 		const merged = mergePassState(storedState, [], effectiveRenewalDay, nowMs);
+		const allowanceUsd = merged.state.allowanceUsd ?? plan?.monthlyAllowanceUsd;
 		const resetDate = new Date(merged.period.resetsAt).toISOString().slice(0, 10);
 		const lines: string[] = [];
 		lines.push(
 			plan
-				? `Plan: ${plan.label} (${formatUsd(plan.monthlyAllowanceUsd)} monthly allowance)`
+				? `Plan: ${plan.label} (${formatUsd(plan.monthlyPriceUsd)}/mo, ${formatUsd(plan.monthlyAllowanceUsd)} allowance)`
 				: "Plan: not configured",
 		);
 		if (envPlanId !== undefined || envRenewalDay !== undefined) {
@@ -1039,10 +1060,19 @@ export function runPassConfigCommand(
 		}
 		lines.push(`Renewal day: ${effectiveRenewalDay} (UTC)`);
 		lines.push(`Cycle: ${merged.period.periodStart} → ${resetDate} UTC`);
-		if (plan) {
-			const remainingUsd = Math.max(0, roundUsd(plan.monthlyAllowanceUsd - merged.trackedUsd));
+		if (merged.state.allowanceUsd !== undefined) {
+			const carriedUsd =
+				plan && merged.state.allowanceUsd > plan.monthlyAllowanceUsd
+					? merged.state.allowanceUsd - plan.monthlyAllowanceUsd
+					: undefined;
 			lines.push(
-				`Tracked: ${formatUsd(merged.trackedUsd)} / ${formatUsd(plan.monthlyAllowanceUsd)} (${formatUsd(remainingUsd)} left; ${merged.trackedAttempts} observed attempts)`,
+				`Allowance override: ${formatUsd(merged.state.allowanceUsd)} for this cycle${carriedUsd !== undefined ? ` (includes ${formatUsd(carriedUsd)} carried over)` : ""}`,
+			);
+		}
+		if (plan && allowanceUsd !== undefined) {
+			const remainingUsd = Math.max(0, roundUsd(allowanceUsd - merged.trackedUsd));
+			lines.push(
+				`Tracked: ${formatUsd(merged.trackedUsd)} / ${formatUsd(allowanceUsd)} (${formatUsd(remainingUsd)} left; ${merged.trackedAttempts} observed attempts)`,
 			);
 		} else {
 			lines.push(`Tracked: ${formatUsd(merged.trackedUsd)} (${merged.trackedAttempts} observed attempts)`);
@@ -1078,7 +1108,10 @@ export function runPassConfigCommand(
 			delete nextState.baselineUsd;
 			delete nextState.baselineAtMs;
 			delete nextState.archivedUsd;
+			delete nextState.allowanceUsd;
 			nextState.attempts = [];
+		} else if (storedState.plan !== planId) {
+			delete nextState.allowanceUsd;
 		}
 		writePassState(statePath, nextState);
 		const resetDate = new Date(period.resetsAt).toISOString().slice(0, 10);
@@ -1088,7 +1121,7 @@ export function runPassConfigCommand(
 				: "";
 		return {
 			ok: true,
-			message: `Pass plan set to ${plan.label} (${formatUsd(plan.monthlyAllowanceUsd)} monthly allowance, renewal day ${renewalDay} UTC; cycle ${period.periodStart} → ${resetDate} UTC).${envNote}`,
+			message: `Pass plan set to ${plan.label} (${formatUsd(plan.monthlyPriceUsd)}/mo, ${formatUsd(plan.monthlyAllowanceUsd)} monthly allowance, renewal day ${renewalDay} UTC; cycle ${period.periodStart} → ${resetDate} UTC).${envNote}`,
 			state: nextState,
 		};
 	}
@@ -1109,6 +1142,7 @@ export function runPassConfigCommand(
 			delete nextState.baselineUsd;
 			delete nextState.baselineAtMs;
 			delete nextState.archivedUsd;
+			delete nextState.allowanceUsd;
 			nextState.attempts = [];
 		}
 		writePassState(statePath, nextState);
@@ -1142,13 +1176,64 @@ export function runPassConfigCommand(
 		};
 	}
 
+	if (subcommand === "allowance") {
+		if (tokens.length !== 2) return passCommandError();
+		const period = passBillingPeriod(effectiveRenewalDay, nowMs);
+		const arg = tokens[1].toLowerCase();
+		if (arg === "clear" || arg === "reset") {
+			const nextState: RouterPlusPassState = {
+				...storedState,
+				version: 1,
+				periodStart: period.periodStart,
+				attempts: [...storedState.attempts],
+			};
+			delete nextState.allowanceUsd;
+			if (storedState.periodStart !== period.periodStart) {
+				delete nextState.baselineUsd;
+				delete nextState.baselineAtMs;
+				delete nextState.archivedUsd;
+				nextState.attempts = [];
+			}
+			writePassState(statePath, nextState);
+			return {
+				ok: true,
+				message: `Allowance override cleared for cycle starting ${period.periodStart}.`,
+				state: nextState,
+			};
+		}
+		const allowanceUsd = positive(tokens[1]);
+		if (allowanceUsd === undefined) return passCommandError();
+		const nextState: RouterPlusPassState = {
+			...storedState,
+			version: 1,
+			periodStart: period.periodStart,
+			allowanceUsd: roundUsd(allowanceUsd),
+			attempts: [...storedState.attempts],
+		};
+		if (storedState.periodStart !== period.periodStart) {
+			delete nextState.baselineUsd;
+			delete nextState.baselineAtMs;
+			delete nextState.archivedUsd;
+			nextState.attempts = [];
+		}
+		writePassState(statePath, nextState);
+		const planId = envPlanId ?? storedState.plan;
+		const plan = planId ? ROUTERPLUS_PASS_PLANS[planId] : undefined;
+		const baseNote = plan ? ` (plan base ${formatUsd(plan.monthlyAllowanceUsd)})` : "";
+		return {
+			ok: true,
+			message: `Current cycle allowance set to ${formatUsd(allowanceUsd)}${baseNote} for cycle starting ${period.periodStart}.`,
+			state: nextState,
+		};
+	}
+
 	if (subcommand === "clear" || subcommand === "reset") {
 		if (tokens.length !== 1) return passCommandError();
 		const nextState: RouterPlusPassState = { version: 1, attempts: [] };
 		writePassState(statePath, nextState);
 		return {
 			ok: true,
-			message: "RouterPlus Pass configuration and local ledger cleared.",
+			message: "RouterPlus Pass configuration, allowance override, and local ledger cleared.",
 			state: nextState,
 		};
 	}
@@ -1158,7 +1243,7 @@ export function runPassConfigCommand(
 
 export const routerplusUsageProvider: RouterPlusUsageProvider = {
 	id: PROVIDER_ID,
-	cacheVersion: 3,
+	cacheVersion: 4,
 	validatesCredentials: true,
 	supports: params =>
 		params.provider === PROVIDER_ID &&

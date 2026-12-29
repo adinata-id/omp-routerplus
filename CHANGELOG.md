@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Add `/routerplus-pass allowance <usd|clear>` to override the current cycle's allowance for carried-over credit (e.g. after a plan upgrade); the override resets at renewal.
+- Show the current plan, tracked usage, and remaining allowance in the `/routerplus-pass` interactive menu title, and include the monthly price in plan/status output.
+- Include carried-over allowance in the monthly Pass estimate note and keep Pass limits ahead of key spend and prepaid credits in `omp usage`.
+
 ## 0.2.0
 
 - Report recent RouterPlus Pass allowance draws from `GET /v1/usage` (`recent_attempts`) as `RouterPlus Pass (Last N)`.

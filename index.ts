@@ -77,6 +77,7 @@ const PASS_PLAN_CHOICES = [
 	{ label: "RouterPlus Pass Max ($50/mo · $1,500 allowance)", planId: "max" as const },
 ];
 const PASS_SYNC_CHOICE = "Sync Console usage baseline ($ used)";
+const PASS_ALLOWANCE_CHOICE = "Set current cycle allowance override ($ total)";
 const PASS_STATUS_CHOICE = "Show current Pass tracking status";
 const PASS_CLEAR_CHOICE = "Clear Pass plan configuration";
 const PASS_REFRESH_HINT =
@@ -88,15 +89,27 @@ function isPassMutation(args: string): boolean {
 		subcommand === "plan" ||
 		subcommand === "renewal" ||
 		subcommand === "sync" ||
+		subcommand === "allowance" ||
 		subcommand === "clear" ||
 		subcommand === "reset"
 	);
 }
 
+function passMenuTitle(): string {
+	const status = runPassConfigCommand("status");
+	if (!status.ok) return "RouterPlus Pass Usage Tracking";
+	const lines = status.message.split("\n");
+	const planLine = lines.find(line => line.startsWith("Plan: "));
+	const trackedLine = lines.find(line => line.startsWith("Tracked: "));
+	const summary = [planLine, trackedLine].filter((line): line is string => line !== undefined).join(" · ");
+	return summary.length > 0 ? `RouterPlus Pass Usage Tracking — ${summary}` : "RouterPlus Pass Usage Tracking";
+}
+
 async function runInteractivePassConfig(ctx: PassCommandContext): Promise<void> {
-	const selection = await ctx.ui.select("RouterPlus Pass Usage Tracking", [
+	const selection = await ctx.ui.select(passMenuTitle(), [
 		...PASS_PLAN_CHOICES.map(choice => choice.label),
 		PASS_SYNC_CHOICE,
+		PASS_ALLOWANCE_CHOICE,
 		PASS_STATUS_CHOICE,
 		PASS_CLEAR_CHOICE,
 	]);
@@ -158,6 +171,22 @@ async function runInteractivePassConfig(ctx: PassCommandContext): Promise<void> 
 			return;
 		}
 		const result = runPassConfigCommand(`sync ${trimmed}`);
+		if (!result.ok) {
+			ctx.ui.notify(result.message, "error");
+			return;
+		}
+		ctx.ui.notify(`${result.message}\n${PASS_REFRESH_HINT}`, "info");
+		return;
+	}
+
+	if (selection === PASS_ALLOWANCE_CHOICE) {
+		const allowanceInput = await ctx.ui.input(
+			"Current cycle allowance from Console Billing (USD, includes carried over; leave blank to clear)",
+			"0.00",
+		);
+		if (allowanceInput === undefined) return;
+		const trimmed = allowanceInput.trim();
+		const result = runPassConfigCommand(trimmed.length === 0 ? "allowance clear" : `allowance ${trimmed}`);
 		if (!result.ok) {
 			ctx.ui.notify(result.message, "error");
 			return;

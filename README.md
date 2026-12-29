@@ -51,13 +51,13 @@ Shows the key spend limit when the key has one, prepaid RouterPlus credits or ba
 
 `GET /v1/usage` returns up to the 20 most recent settled attempts, including each Pass request's allowance draw (`recent_attempts[].inference_cost_usd`). `omp usage` reports that recent draw automatically as **RouterPlus Pass (Last N)** — no configuration needed. On Pass-only accounts (`balance_usd: 0`, no prepaid credit activity), the misleading `$0.00 left` **RouterPlus Balance** row is omitted and the prepaid `$0.00` status moves into provider notes.
 
-For a monthly allowance progress bar and reset countdown, configure your Pass tier (`pass` $125, `plus` $260, `max` $1,500) and UTC renewal day:
+For a monthly allowance progress bar and reset countdown, configure your Pass tier (`pass` $5/mo · $125, `plus` $10/mo · $260, `max` $50/mo · $1,500) and UTC renewal day:
 
 ```text
 /routerplus-pass
 ```
 
-Or via environment variables:
+The interactive menu shows the current plan, tracked usage, and remaining allowance at the top. Or via environment variables:
 
 ```bash
 export ROUTERPLUS_PASS_PLAN=pass        # pass | plus | max
@@ -71,10 +71,13 @@ export ROUTERPLUS_PASS_RENEWAL_DAY=1    # 1-31, UTC
 /routerplus-pass plan <pass|plus|max> [renewalDay]
 /routerplus-pass renewal <1-31>
 /routerplus-pass sync <usd>
+/routerplus-pass allowance <usd|clear>
 /routerplus-pass clear
 ```
 
 The monthly estimate is backed by a deduplicated local ledger (`~/.omp/agent/routerplus-pass.json`, override with `ROUTERPLUS_PASS_STATE_PATH`). RouterPlus's gateway API exposes no endpoint for the Pass plan tier, total monthly allowance balance, or renewal date — those live behind browser sign-in at [Console → Billing](https://app.routerplus.com/console/billing). Because `GET /v1/usage` only returns the 20 most recent attempts, the local ledger can undercount if you make more than 20 Pass requests between refreshes; use `/routerplus-pass sync <usd>` with the Console's authoritative monthly total to set a baseline for the current cycle. Future Pass attempts are added on top without double-counting.
+
+If your current cycle includes carried-over allowance (for example after upgrading from Pass to Pass Plus), set the Console's total allowance with `/routerplus-pass allowance <usd>` (e.g. `370.52`). The override applies to the current cycle only and resets at renewal; `allowance clear` returns to the plan's base allowance. The Pass plan has no 5-hour or weekly window — only the monthly allowance.
 
 ## Existing `models.yml` provider
 
